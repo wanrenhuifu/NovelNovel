@@ -5,6 +5,8 @@
  * 字符串 id、一章一个 .md、一张卡一个 .json + 图片头像文件。
  * 提示词组装/搜索/排序/导出等纯逻辑直接复用 src/domain，不在这里重写。
  */
+import { existsSync, realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import type { LoreEntry, Preset } from "./domain/types";
 import { parseCharacterBytes } from "./domain/cardImport";
 import { buildCharacterPng, buildNovelDocument, safeName } from "./domain/export";
@@ -32,7 +34,16 @@ import {
 } from "./domain/stateUpdate";
 import { searchChapters, type SearchMatch } from "./domain/search";
 import { countWords, uid } from "./domain/utils";
-import type { Context, ToolRunContext } from "./contract";
+import type {
+  AgentsService,
+  Context,
+  SessionLike,
+  SessionModule,
+  ToolRunContext,
+  WorkspaceEntity,
+  WorkspaceRegistryService,
+} from "./contract";
+import { loadHarnessModule } from "./harness";
 import { FsOps, isStaleVersion, withStaleRetry, type FsSession, type VersionBasis } from "./fsx";
 import {
   WORKSPACE_VERSION,
@@ -230,8 +241,86 @@ function normalizeTargetWords(value: number | null | undefined): number | undefi
   return value;
 }
 
+/** 面板可选的工作区（来自 DSH 的登记表，以及本进程真会话用过的目录） */
+export interface WorkspaceInfo {
+  /** 登记表里的 id；未登记（只有会话用过）时就是目录本身 */
+  id: string;
+  path: string;
+  title: string;
+  /** 是否在 DSH 的工作区登记表里（决定重启后是否还在侧栏） */
+  registered: boolean;
+  status: "ok" | "missing-dir" | "unknown";
+}
+
+export interface WorkspaceListing {
+  workspaces: WorkspaceInfo[];
+  active: WorkspaceInfo | null;
+  /** 部署默认目录（只在没有任何工作区时作为提示，不自动往里写） */
+  defaultDirectory?: string;
+  /** 这个组合里有没有工作区登记表（没有时面板只能列出会话用过的目录） */
+  canCreate: boolean;
+}
+
+/** 面板请求携带的工作区引用（二选一；id 优先） */
+export interface WorkspaceRef {
+  id?: string;
+  cwd?: string;
+}
+
+function codedError(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+
+/** realpath 失败（目录不存在/无权限）时返回原路径：后续校验会把它判成未登记 */
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return path;
+  }
+}
+
+/** 比较用的路径键：Windows 大小写不敏感，两种分隔符视为同一个 */
+function pathKey(path: string): string {
+  const normalized = canonicalPath(path).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function samePath(left: string, right: string): boolean {
+  return pathKey(left) === pathKey(right);
+}
+
+/** 稳定的短 id（FNV-1a）：同一工作目录每次拿到同一个合成会话 id */
+function shortHash(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+function titleOfPath(path: string): string {
+  const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+function cwdOfAgent(agent: { readonly session: { readonly header: { readonly cwd?: string } } }): string | undefined {
+  const cwd = agent.session.header.cwd;
+  return typeof cwd === "string" && cwd.trim() !== "" ? cwd : undefined;
+}
+
 export class NovelStore {
   private readonly ops: FsOps;
+  private readonly ctx: Context;
+
+  /**
+   * 面板的**合成会话**：`sandboxPolicy.resolve` 要读会话的 projection，`{header:{cwd}}`
+   * 的伪体会直接 TypeError。没有活会话的工作区因此造一个真的 `Session`（空日志），
+   * 按目录缓存——它的 `header.cwd` 就是沙箱边界，写入仍然受部署默认 mode 约束。
+   */
+  private readonly panelSessions = new Map<string, SessionLike>();
+  private sessionModulePromise: Promise<SessionModule | undefined> | undefined;
 
   /**
    * 本进程里会话真正用过的工作目录 → **那个会话的真品**。
@@ -249,6 +338,7 @@ export class NovelStore {
     ctx: Context,
     private readonly config: NovelConfig,
   ) {
+    this.ctx = ctx;
     this.ops = new FsOps(ctx);
   }
 
@@ -325,6 +415,342 @@ export class NovelStore {
   /** 已知工作目录清单（供前端在 403 时自助纠正） */
   knownWorkspaces(): string[] {
     return [...this.workspaces.keys()];
+  }
+
+  // ── 工作区绑定（面板启动 / 无会话场景）─────────────────────────────
+  // 旧版面板要求"先在本会话里跑一次 novel_* 工具"才能取数：HTTP 路由没有会话上下文，
+  // 而白名单只记工具用过的目录。现在改成认 DSH 的**工作区登记表**（用户显式登记过的目录），
+  // 并且按目录找活会话 / 合成会话——面板因此可以零前置地打开。
+
+  private workspaceRegistry(): WorkspaceRegistryService | undefined {
+    return this.ctx.get<WorkspaceRegistryService>("workspaceRegistry");
+  }
+
+  private liveAgents(): readonly {
+    readonly session: { readonly header: { readonly cwd?: string } };
+  }[] {
+    return this.ctx.get<AgentsService>("agents")?.list() ?? [];
+  }
+
+  private findRecordedCwd(cwd: string): string | undefined {
+    for (const known of this.workspaces.keys()) {
+      if (samePath(known, cwd)) return known;
+    }
+    return undefined;
+  }
+
+  /** 这个目录有没有活着的真会话（优先用它：沙箱 mode 覆盖与观察记账都对得上） */
+  private liveSessionFor(cwd: string): SessionLike | undefined {
+    for (const agent of this.liveAgents()) {
+      const agentCwd = cwdOfAgent(agent);
+      if (agentCwd !== undefined && samePath(agentCwd, cwd)) {
+        return agent.session as unknown as SessionLike;
+      }
+    }
+    return undefined;
+  }
+
+  private async sessionModule(): Promise<SessionModule | undefined> {
+    this.sessionModulePromise ??= loadHarnessModule<SessionModule>("@deepseek-ai/dsh-session").catch(
+      (error: unknown) => {
+        this.ctx.logger.warn(
+          `dsh-novelnovel: panel sessions unavailable (${(error as Error).message})`,
+        );
+        return undefined;
+      },
+    );
+    return this.sessionModulePromise;
+  }
+
+  /**
+   * 没有活会话时造一个**真的** Session（空日志）并按目录缓存。
+   *
+   * 为什么不能只造 `{ header: { cwd } }`：`sandboxPolicy.resolve` 的 override 读取会调
+   * `session.snapshotEvents()`（见 `dsh-session-projection` 的 `cellFor`），伪体会 TypeError。
+   * 合成会话的 mode 是部署默认——面板不给自己提权，这正是期望的边界。
+   */
+  private async panelSessionFor(cwd: string): Promise<SessionLike> {
+    const key = pathKey(cwd);
+    const cached = this.panelSessions.get(key);
+    if (cached !== undefined) return cached;
+    const module = await this.sessionModule();
+    if (module === undefined) {
+      throw codedError(
+        "NN_NO_SESSION",
+        "this workspace has no live session and the plugin cannot create one in this composition; " +
+          "open a conversation in that workspace first",
+      );
+    }
+    const id = module.SessionId(`novel-panel-${shortHash(key)}`);
+    const session = module.Session.create(id, [], {
+      version: module.SESSION_FORMAT_VERSION,
+      id,
+      createdAt: Date.now(),
+      cwd,
+      isSeeded: false,
+    });
+    this.panelSessions.set(key, session);
+    return session;
+  }
+
+  private async sessionForCwd(cwd: string): Promise<SessionLike> {
+    const recorded = this.findRecordedCwd(cwd);
+    if (recorded !== undefined) {
+      const session = this.workspaces.get(recorded);
+      if (session !== undefined) return session as unknown as SessionLike;
+    }
+    const live = this.liveSessionFor(cwd);
+    if (live !== undefined) return live;
+    return this.panelSessionFor(cwd);
+  }
+
+  private async isAllowedCwd(cwd: string): Promise<boolean> {
+    if (this.findRecordedCwd(cwd) !== undefined) return true;
+    if (this.liveSessionFor(cwd) !== undefined) return true;
+    const registry = this.workspaceRegistry();
+    if (registry !== undefined) {
+      if (registry.list().some((workspace) => samePath(workspace.path, cwd))) return true;
+      try {
+        if ((await registry.resolveByPath(cwd)) !== undefined) return true;
+      } catch {
+        // 目录不存在时 resolveByPath 会 reject；按"未登记"处理
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 解析面板请求要用的工作目录。
+   *
+   * 信任顺序：登记表 id → 本进程会话用过的目录 → 活会话目录。**不认任意路径**：
+   * 前端能说的只是"哪个工作区"，能不能读写由这里判定（fence 只保证请求来自本页，
+   * 不保证它没被改坏）。解析不出来时用带 code 的错误，路由层翻成 403/400。
+   */
+  private async resolveWorkspaceCwd(ref: WorkspaceRef): Promise<string> {
+    const registry = this.workspaceRegistry();
+    let candidate: string | undefined;
+    let trusted = false;
+
+    if (ref.id !== undefined && ref.id !== "") {
+      const entity = registry?.get(ref.id);
+      if (entity !== undefined) {
+        candidate = entity.path;
+        trusted = true;
+      } else if (this.findRecordedCwd(ref.id) !== undefined) {
+        candidate = ref.id;
+        trusted = true;
+      }
+    }
+    if (candidate === undefined && ref.cwd !== undefined && ref.cwd !== "") {
+      candidate = ref.cwd;
+    }
+    if (candidate === undefined) {
+      // 没带参数：只见过一个目录就它；否则活会话唯一时用它；再否则登记表第一个。
+      const recorded = [...this.workspaces.keys()];
+      if (recorded.length === 1) {
+        candidate = recorded[0];
+        trusted = true;
+      } else {
+        const liveCwds = this.liveAgents()
+          .map(cwdOfAgent)
+          .filter((cwd): cwd is string => cwd !== undefined);
+        const distinct = [...new Map(liveCwds.map((cwd) => [pathKey(cwd), cwd])).values()];
+        if (distinct.length === 1) {
+          candidate = distinct[0];
+          trusted = true;
+        } else {
+          const first = registry?.list()[0];
+          if (first !== undefined) {
+            candidate = first.path;
+            trusted = true;
+          } else if (recorded.length > 0) {
+            candidate = recorded[recorded.length - 1];
+            trusted = true;
+          }
+        }
+      }
+    }
+    if (candidate === undefined) {
+      throw codedError(
+        "NN_NO_WORKSPACE",
+        "no workspace is available yet: open a folder in the panel to start writing",
+      );
+    }
+    if (!isAbsolute(candidate)) {
+      throw codedError("NN_BAD_REQUEST", "workspace path must be absolute");
+    }
+    if (!trusted && !(await this.isAllowedCwd(candidate))) {
+      throw codedError(
+        "NN_UNKNOWN_WORKSPACE",
+        "this directory is not a workspace known to this harness: pick it from the workspace list first",
+      );
+    }
+    return canonicalPath(candidate);
+  }
+
+  /**
+   * 面板请求的文件会话。`write` 时把真会话放进 actor，让「先读后写」策略照常记账
+   * （与工具写入同一条路径；面板不是例外）。
+   */
+  async bindWorkspace(ref: WorkspaceRef = {}, write = false): Promise<FsSession> {
+    const cwd = await this.resolveWorkspaceCwd(ref);
+    const session = await this.sessionForCwd(cwd);
+    const base = this.ops.sessionFor(session as unknown as { readonly header: { readonly cwd?: string } });
+    if (!write) return base;
+    return { ...base, actor: { agent: { session } } };
+  }
+
+  private async statusOf(workspace: WorkspaceEntity): Promise<WorkspaceInfo["status"]> {
+    try {
+      return await workspace.status();
+    } catch {
+      return "unknown";
+    }
+  }
+
+  private async infoFor(cwd: string, registeredId?: string): Promise<WorkspaceInfo> {
+    const registry = this.workspaceRegistry();
+    const entity =
+      registeredId === undefined
+        ? registry?.list().find((workspace) => samePath(workspace.path, cwd))
+        : registry?.get(registeredId);
+    if (entity !== undefined) {
+      return {
+        id: entity.id,
+        path: entity.path,
+        title: entity.title || titleOfPath(entity.path),
+        registered: true,
+        status: await this.statusOf(entity),
+      };
+    }
+    return {
+      id: cwd,
+      path: cwd,
+      title: titleOfPath(cwd),
+      registered: false,
+      status: existsSync(cwd) ? "ok" : "missing-dir",
+    };
+  }
+
+  /** 面板的工作区清单：登记表在前（侧栏顺序），再补本进程会话用过的目录 */
+  async listWorkspaces(): Promise<WorkspaceListing> {
+    const registry = this.workspaceRegistry();
+    const infos = new Map<string, WorkspaceInfo>();
+    for (const workspace of registry?.list() ?? []) {
+      infos.set(pathKey(workspace.path), {
+        id: workspace.id,
+        path: workspace.path,
+        title: workspace.title || titleOfPath(workspace.path),
+        registered: true,
+        status: await this.statusOf(workspace),
+      });
+    }
+    const extras = [...this.workspaces.keys()];
+    for (const agent of this.liveAgents()) {
+      const cwd = cwdOfAgent(agent);
+      if (cwd !== undefined) extras.push(cwd);
+    }
+    for (const cwd of extras) {
+      const key = pathKey(cwd);
+      if (infos.has(key)) continue;
+      infos.set(key, await this.infoFor(cwd));
+    }
+    const workspaces = [...infos.values()];
+    return {
+      workspaces,
+      active: await this.activeWorkspace(workspaces),
+      ...(this.ctx.get<{ readonly defaultDirectory: string }>("workingDirectory") !== undefined
+        ? {
+            defaultDirectory: this.ctx.get<{ readonly defaultDirectory: string }>("workingDirectory")!
+              .defaultDirectory,
+          }
+        : {}),
+      canCreate: registry !== undefined,
+    };
+  }
+
+  /** 面板当前绑定的是哪个工作区（给项目列表回显用） */
+  async describeWorkspace(cwd: string): Promise<WorkspaceInfo> {
+    return this.infoFor(cwd);
+  }
+
+  /**
+   * 一个作品的**轻量指纹**：只 stat 几个索引文件 + 列一次 characters 目录，不读任何正文。
+   *
+   * 面板用它做自动刷新检测。`ctx.fs` 的 version 是 `dev:ino:size:mtimeNs:ctimeNs` 字符串，
+   * 内容改动（哪怕字节数不变）也会变；所以这个指纹足够判断"磁盘上有没有人写过"。
+   * 章节正文的改动会先经过 `patchChapter` 写索引，因此索引文件覆盖了 append/write；
+   * 直接手改 `.md` 而不动索引的情况不在这个指纹里（面板仍可用「刷新」强制重取）。
+   */
+  async projectRevision(session: FsSession, projectId: string): Promise<string> {
+    const files = [
+      this.projectFile(projectId),
+      this.lorebookFile(projectId),
+      this.presetsFile(projectId),
+      this.chapterIndexFile(projectId),
+      this.stateFile(projectId),
+      this.sourcesIndexFile(projectId),
+    ];
+    const parts: string[] = [];
+    for (const file of files) {
+      const target = await this.ops.resolve(file, session);
+      const info = await this.ctx.fs.stat(target, session.signal);
+      parts.push(`${file}:${info === undefined ? "absent" : String(info.version)}`);
+    }
+    const characters = await this.ops.listDir(this.charactersDir(projectId), session);
+    parts.push(
+      `characters:${characters
+        .map((entry) => `${entry.name}:${entry.version === undefined ? "" : String(entry.version)}`)
+        .sort()
+        .join(",")}`,
+    );
+    return shortHash(parts.join("|"));
+  }
+
+  private async activeWorkspace(known?: WorkspaceInfo[]): Promise<WorkspaceInfo | null> {
+    const workspaces = known ?? (await this.listWorkspaces()).workspaces;
+    if (workspaces.length === 0) return null;
+    // 只有一个活会话时它就是"当前"——多会话时没有请求级会话可依附，交给前端显示选择器
+    const liveCwds = this.liveAgents()
+      .map(cwdOfAgent)
+      .filter((cwd): cwd is string => cwd !== undefined);
+    const distinct = [...new Map(liveCwds.map((cwd) => [pathKey(cwd), cwd])).values()];
+    if (distinct.length === 1) {
+      return workspaces.find((workspace) => samePath(workspace.path, distinct[0])) ?? null;
+    }
+    return workspaces[0] ?? null;
+  }
+
+  /** 把一个已存在的目录登记成 DSH 工作区（面板的"打开文件夹"） */
+  async createWorkspace(path: string): Promise<WorkspaceInfo> {
+    const registry = this.workspaceRegistry();
+    if (registry === undefined) {
+      throw codedError(
+        "NN_UNSUPPORTED",
+        "this composition has no workspace registry, so the panel cannot add a folder",
+      );
+    }
+    const trimmed = path.trim();
+    if (trimmed === "" || !isAbsolute(trimmed)) {
+      throw codedError("NN_BAD_REQUEST", "workspace path must be an absolute directory path");
+    }
+    let workspace: WorkspaceEntity;
+    try {
+      workspace = await registry.create(trimmed);
+    } catch (error) {
+      // 目录不存在/不是目录/realpath 失败：这是用户输入问题，不是插件内部错误
+      throw codedError(
+        "NN_BAD_REQUEST",
+        `cannot add this workspace: ${(error as Error).message}`,
+      );
+    }
+    return {
+      id: workspace.id,
+      path: workspace.path,
+      title: workspace.title || titleOfPath(workspace.path),
+      registered: true,
+      status: await this.statusOf(workspace),
+    };
   }
 
   /** 读工作区外的文本文件（预设/卡片导入用），文件不存在即报错 */
@@ -853,6 +1279,20 @@ export class NovelStore {
   ): Promise<{ record: SourceRecord; payload: DecomposedSource; report: string[]; merged: { added: number; skipped: number } }> {
     const bytes = await this.ops.readBytesOrNull(filePath, session);
     if (bytes === null || bytes === undefined) throw new Error(`找不到要导入的文件：${filePath}`);
+    return this.importSourceBytes(session, projectId, bytes, filePath);
+  }
+
+  /**
+   * 同一套拆解/落盘链路，但**字节由调用方直接给**（面板上传走这条）。
+   * 与 `importCharacterBytes` 同一个理由：不为一次上传在用户数据目录里留中间文件。
+   */
+  async importSourceBytes(
+    session: FsSession,
+    projectId: string,
+    bytes: Uint8Array,
+    originName: string,
+  ): Promise<{ record: SourceRecord; payload: DecomposedSource; report: string[]; merged: { added: number; skipped: number } }> {
+    if (bytes.byteLength === 0) throw new Error("empty upload");
 
     let payload: DecomposedSource;
     let kind: "card" | "lore-book";
@@ -876,7 +1316,7 @@ export class NovelStore {
     }
     try {
       if (structuredBook) throw new Error("structured world book, not a character card");
-      const parsed = await parseCharacterBytes(bytes, filePath);
+      const parsed = await parseCharacterBytes(bytes, originName);
       payload = decomposeCard(parsed.character, parsed.loreEntries);
       kind = "card";
     } catch (cardError) {
@@ -910,7 +1350,7 @@ export class NovelStore {
       name: payload.name,
       enabled: true,
       priority: await this.nextSourcePriority(session, projectId),
-      originFile: filePath,
+      originFile: originName,
       originSize: bytes.length,
       createdAt: Date.now(),
       counts: channelCounts(payload.entries),
@@ -1000,7 +1440,19 @@ export class NovelStore {
     session: FsSession,
     projectId: string,
     ref: string,
-    patch: { name?: string; keys?: string; content?: string; enabled?: boolean; toggle?: boolean },
+    patch: {
+      name?: string;
+      keys?: string;
+      content?: string;
+      enabled?: boolean;
+      toggle?: boolean;
+      /** 世界书保真字段（面板可改）：`constant` 决定"有关键词也常驻" */
+      constant?: boolean;
+      /** `null` = 删掉这个可选字段 */
+      position?: "before_char" | "after_char" | null;
+      /** `null` = 删掉这个可选字段（回到按 keys 推断） */
+      channel?: LoreEntry["channel"] | null;
+    },
   ): Promise<LoreEntry> {
     // add 侧会 trim name/keys/content；update 侧同样处理，否则 " 旧伤 " / "" 会落盘，
     // 之后精确与唯一部分匹配全都失效（只能靠 id 找）。
@@ -1014,6 +1466,18 @@ export class NovelStore {
       if (patch.keys !== undefined) entry.keys = normalizeLoreKeys(patch.keys);
       if (patch.content !== undefined) entry.content = patch.content;
       if (patch.enabled !== undefined) entry.enabled = patch.enabled;
+      if (patch.constant !== undefined) {
+        if (patch.constant) entry.constant = true;
+        else delete entry.constant;
+      }
+      if (patch.position !== undefined) {
+        if (patch.position === null) delete entry.position;
+        else entry.position = patch.position;
+      }
+      if (patch.channel !== undefined) {
+        if (patch.channel === null) delete entry.channel;
+        else entry.channel = patch.channel;
+      }
       // toggle 在解析出唯一词条之后再翻转，避免部分匹配时读到错误的前值
       if (patch.toggle === true) entry.enabled = !entry.enabled;
       await this.writeLorebook(session, projectId, entries, basis);
@@ -1423,6 +1887,39 @@ export class NovelStore {
     }
     if (fresh.length > 0) await this.rememberChapterWords(session, projectId, fresh);
     return { chapterCount: metas.length, words };
+  }
+
+  /**
+   * 章节列表 + **逐章字数**，走按文件大小校验的缓存：面板的章节列表要显示每章字数
+   * （体量条），但为了一个数字把全书正文读一遍在长篇上不可接受。
+   * 缓存缺失或大小对不上时才读那一章（与 `listChapterWordCounts` 同一套判据）。
+   */
+  async listChapterSummaries(
+    session: FsSession,
+    projectId: string,
+  ): Promise<{ meta: ChapterMeta; words: number; hasBody: boolean }[]> {
+    const metas = await this.listChapterMetas(session, projectId);
+    const sizes = await this.chapterBodySizes(session, projectId);
+    const fresh: { id: string; words: number; size: number }[] = [];
+    const out: { meta: ChapterMeta; words: number; hasBody: boolean }[] = [];
+    for (const meta of metas) {
+      const size = sizes.get(meta.id);
+      if (size === undefined) {
+        out.push({ meta, words: 0, hasBody: false });
+        continue;
+      }
+      const cached = meta.wordsCache;
+      if (cached !== undefined && cached.size === size) {
+        out.push({ meta, words: cached.words, hasBody: true });
+        continue;
+      }
+      const content = (await this.ops.readTextOrNull(this.chapterFile(projectId, meta.id), session)) ?? "";
+      const words = countWords(content);
+      fresh.push({ id: meta.id, words, size });
+      out.push({ meta, words, hasBody: true });
+    }
+    if (fresh.length > 0) await this.rememberChapterWords(session, projectId, fresh);
+    return out;
   }
 
   /**
@@ -2176,7 +2673,20 @@ export class NovelStore {
     session: FsSession,
     projectId: string,
     characterId: string,
-    patch: Partial<Pick<StoredCharacter, "name" | "description" | "personality" | "scenario" | "active">>,
+    patch: Partial<
+      Pick<
+        StoredCharacter,
+        | "name"
+        | "description"
+        | "personality"
+        | "scenario"
+        | "firstMes"
+        | "mesExample"
+        | "creatorNotes"
+        | "creator"
+        | "active"
+      >
+    >,
   ): Promise<StoredCharacter> {
     if (patch.name !== undefined && !patch.name.trim()) {
       throw new Error("character name cannot be empty");
@@ -2216,17 +2726,38 @@ export class NovelStore {
     return character;
   }
 
-  /** 再导出为 SillyTavern 角色卡 PNG（chara + ccv3 双写） */
-  async exportCharacterPng(
+  /** 单张卡的完整字段（面板的详情/编辑用） */
+  async readCharacter(
     session: FsSession,
     projectId: string,
-    characterId: string,
-    outPath?: string,
-  ): Promise<{ path: string; bytes: number }> {
-    const characters = await this.listCharacters(session, projectId);
-    const character = characters.find((c) => c.id === characterId);
-    if (!character) throw new Error(`character not found: ${characterId}`);
-    // 头像按记录的文件名读取（可能是 webp/jpeg），非 PNG 时 buildCharacterPng 会用占位图
+    ref: string,
+  ): Promise<StoredCharacter> {
+    return this.resolveCharacter(session, projectId, ref);
+  }
+
+  /** 头像字节；没有头像或文件读不到时返回 null（面板显示首字占位） */
+  async readAvatar(
+    session: FsSession,
+    projectId: string,
+    ref: string,
+  ): Promise<{ bytes: Uint8Array; mediaType: string } | null> {
+    const character = await this.resolveCharacter(session, projectId, ref);
+    if (character.avatar === null) return null;
+    const bytes = await this.ops.readBytesOrNull(
+      this.characterAvatarPath(projectId, character.avatar),
+      session,
+    );
+    if (bytes === null || bytes === undefined) return null;
+    return { bytes, mediaType: mediaTypeOf(character.avatar) || "application/octet-stream" };
+  }
+
+  /** 再导出 PNG 的字节（面板直接下载，不落中间文件） */
+  async characterPngBytes(
+    session: FsSession,
+    projectId: string,
+    ref: string,
+  ): Promise<{ bytes: Uint8Array; name: string }> {
+    const character = await this.resolveCharacter(session, projectId, ref);
     const avatarBytes = character.avatar
       ? await this.ops.readBytesOrNull(
           this.characterAvatarPath(projectId, character.avatar),
@@ -2234,36 +2765,41 @@ export class NovelStore {
         )
       : null;
     const png = await buildCharacterPng(character, avatarBytes ?? null);
-    const target =
-      outPath?.trim() || `${this.exportsDir(projectId)}/${safeName(character.name)}.png`;
-    await this.ops.writeBytes(target, png, session);
-    return { path: target, bytes: png.length };
+    return { bytes: png, name: `${safeName(character.name)}.png` };
+  }
+
+  /** 再导出为 SillyTavern 角色卡 PNG（chara + ccv3 双写） */
+  async exportCharacterPng(
+    session: FsSession,
+    projectId: string,
+    characterId: string,
+    outPath?: string,
+  ): Promise<{ path: string; bytes: number }> {
+    const built = await this.characterPngBytes(session, projectId, characterId);
+    const target = outPath?.trim() || `${this.exportsDir(projectId)}/${built.name}`;
+    await this.ops.writeBytes(target, built.bytes, session);
+    return { path: target, bytes: built.bytes.length };
   }
 
   // ── 导出 ──────────────────────────────────────────────────────────────
 
-  async exportDocument(
+  /** 整本正文（面板下载用；不落盘） */
+  async documentText(
     session: FsSession,
     projectId: string,
     format: "md" | "txt",
-  ): Promise<ExportResult> {
+  ): Promise<{ text: string; chapters: number; words: number }> {
     const project = await this.readProject(session, projectId);
     const chapters = await this.listChapters(session, projectId);
-    const text = buildNovelDocument(project, chapters, format);
-    const path = `${this.exportsDir(projectId)}/${safeName(project.title)}.${format}`;
-    // 不覆盖：导出文件名是固定的，再导一次就抹掉上一份——用户可能已经在那份上改过。
-    // 与角色卡导出 PNG（writeBytes 同样默认拒绝覆盖）保持同一套规矩。
-    await this.ops.writeText(path, text, session, undefined, false);
     return {
-      path,
-      bytes: Buffer.byteLength(text, "utf8"),
+      text: buildNovelDocument(project, chapters, format),
       chapters: chapters.length,
       words: chapters.reduce((sum, chapter) => sum + chapter.words, 0),
     };
   }
 
-  /** 全量备份：作品、章节、角色卡、预设、世界书一并落到一个 JSON */
-  async exportBackup(session: FsSession, projectId: string): Promise<ExportResult> {
+  /** 全量备份 JSON（面板下载用；不落盘） */
+  async backupJson(session: FsSession, projectId: string): Promise<string> {
     const project = await this.readProject(session, projectId);
     const chapters = await this.listChapters(session, projectId);
     const characters = await this.listCharacters(session, projectId);
@@ -2277,9 +2813,35 @@ export class NovelStore {
       chapters,
       characters,
     };
+    return `${JSON.stringify(payload, null, 2)}\n`;
+  }
+
+  async exportDocument(
+    session: FsSession,
+    projectId: string,
+    format: "md" | "txt",
+  ): Promise<ExportResult> {
+    const project = await this.readProject(session, projectId);
+    const built = await this.documentText(session, projectId, format);
+    const path = `${this.exportsDir(projectId)}/${safeName(project.title)}.${format}`;
+    // 不覆盖：导出文件名是固定的，再导一次就抹掉上一份——用户可能已经在那份上改过。
+    // 与角色卡导出 PNG（writeBytes 同样默认拒绝覆盖）保持同一套规矩。
+    await this.ops.writeText(path, built.text, session, undefined, false);
+    return {
+      path,
+      bytes: Buffer.byteLength(built.text, "utf8"),
+      chapters: built.chapters,
+      words: built.words,
+    };
+  }
+
+  /** 全量备份：作品、章节、角色卡、预设、世界书一并落到一个 JSON */
+  async exportBackup(session: FsSession, projectId: string): Promise<ExportResult> {
+    const project = await this.readProject(session, projectId);
+    const text = await this.backupJson(session, projectId);
+    const chapters = await this.listChapters(session, projectId);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     const path = `${this.exportsDir(projectId)}/backup-${safeName(project.id)}-${stamp}.json`;
-    const text = `${JSON.stringify(payload, null, 2)}\n`;
     await this.ops.writeText(path, text, session);
     return {
       path,

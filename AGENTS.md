@@ -5,8 +5,9 @@ agent 直接用 `novel_*` 工具写作、导卡、维护设定、检索、导出
 harness 提供的能力：正文由当前会话写，`novel_review` 的语义自检走 `ctx.subagents` 委派一个一次性
 子 agent），数据落 `<工作目录>/<dataDir>/`。领域逻辑集中在 `src/domain/`。
 
-**两个半边都做**：宿主半边是 Node 侧的工具/技能/命令/系统提示词段 + 4 条 `/api/novel.*` 路由（读 + 写）；
-客户端半边是 Web 侧栏的**读写**面板（作品 / 章节 / 正文 / 角色卡 / 目标字数）。客户端半边是 **fail-closed** 的
+**两个半边都做**：宿主半边是 Node 侧的工具/技能/命令/系统提示词段 + 12 条 `/api/novel.*` 路由
+（工作区启动 + 读 + 写）；客户端半边是 Web 侧栏的**完整管理工作台**（九个 tab：写作 / 作品 / 词条 /
+角色 / 资料 / 预设 / 状态 / 技能 / 导出），打开即可用，不需要先在会话里跑工具。客户端半边是 **fail-closed** 的
 （`dsh.client` 一旦声明，`exports["./client"]` 指向的产物读不到就让**所有**客户端插件一起加载不出来），
 所以两个产物必须同时构建、装之前必须过 `scripts/test-manifest.mjs`、**开发迭代只装专用 profile（`nn`）**。
 曾经整体砍掉过客户端半边（理由与恢复清单见「坑」第一条），现在是恢复后的状态。
@@ -24,11 +25,12 @@ MIT 许可（`LICENSE`）。分发走 `npm pack` 的 tarball（`prepack` 自动�
 ```bash
 npm run build       # esbuild → lib/index.js + lib/client.js（lib/ 不入库；改完 src 必须重建，profile 加载的是产物）
 npm run typecheck   # tsc -p .（严格模式，noUnusedLocals/Parameters，零错误才过）
-npm test            # 15 个纯逻辑单测（10 个 domain + 5 个客户端）
+npm test            # 16 个纯逻辑/产物单测（10 个 domain + 客户端 normalize/logic/render/interaction + manifest + client bundle）
 node scripts/test-card-import.mjs   # 角色卡解析链路（PNG V2 / ccv3 双写 / JSON / V1 / 世界书并入 / 关键词拆分）
 node scripts/test-card-export.mjs   # 角色卡导出往返（编辑后再导出不回退、V1 字段不丢、非 PNG 头像占位、魔数嗅探）
 node scripts/test-preset-import.mjs # 预设导入解析 + story_string 渲染（含空变量报警与 {{char}}）+ 提示词组装 + 截断
 node scripts/test-source-domain.mjs # 资料源拆解与通道分类：真实卡条目名 → 通道判定、计数/拼接、拆卡、两种世界书形状
+node scripts/test-state-domain.mjs  # 状态层：迷你 YAML 初值、<UpdateVariable> 抠块/剥离、JSON Patch 应用与拒绝、树渲染
 node scripts/test-review-domain.mjs # 自检与词条治理：硬门槛（字数/格式/重复）+ 子 agent 结论归一化（各种坏形状）+ 注入排序与双上限 + 筛选只准删
 node scripts/test-search.mjs        # 章节全文搜索：命中/摘要/标题/上限/顺序/全半角/长度变化的小写折叠
 node scripts/test-reorder.mjs       # 章节排序：边界/位移/规范化/不可变性
@@ -93,16 +95,24 @@ npm run test:perf                   # 性能探针（带 ctx.fs 调用计数）
   `src/skillStore.ts` 管**项目级**技能文件（项目根 `.dsh/skills/` 的列出/导入/导出/删除，加载仍由
   harness 负责，不新增技能机制）；`src/fsx.ts` 封装 `ctx.fs`（解析/读写/目录/删除/二进制）与会话构造；
   `src/types.ts` 落盘结构。
-- `src/clientApi.ts` 宿主侧给面板的接口（读 + 写）：`/api/novel.projects` / `novel.project` /
-  `novel.chapter`（GET 读 + POST 写，**path 精确匹配**、读写共用一个 path 靠 method 分流）与
-  `/api/novel.character`（只有 POST：上传字节导入 / 参与开关 / 删除）。鉴权仍归 connection 的 fence，
-  写请求**另加一道同源校验**（`crossOrigin`）。
-  存 `NovelStore.workspaces`（cwd → **真 Session 对象**）与 `workspaceOf` / `writeWorkspaceOf`
-  也在这个用途上：HTTP 路由没有会话上下文，cwd 只能由前端告知并**按白名单校验**；
-  `writeWorkspaceOf` 比读多带一个 `actor`（见「坑」里面板写入记账那条）。
+- `src/clientApi.ts` 宿主侧给面板的接口（读 + 写），共 12 条 `/api/novel.*` 路由，按资源分在
+  `src/api/*.ts`，`mount()` 统一挂载：`novel.workspace`（**唯一不需要工作区**的启动路由：列登记表 /
+  添加目录）、`novel.projects`、`novel.project`、`novel.revision`（轻量指纹，自动检测用）、
+  `novel.chapter`、`novel.character`（含 GET 头像/PNG）、
+  `novel.lorebook`、`novel.preset`、`novel.source`、`novel.state`、`novel.skill`、`novel.export`。
+  鉴权仍归 connection 的 fence，写请求**另加一道同源校验**（`crossOrigin`）。
+  `NovelStore.bindWorkspace` 判定工作目录：DSH 工作区登记表 id → 本进程真会话用过的目录 → 活会话目录；
+  没有活会话时用 `@deepseek-ai/dsh-session` 的 `Session.create` 造一个**空日志合成会话**
+  （`sandboxPolicy.resolve` 要读 projection，伪对象会 TypeError）。写请求把该会话放进 `actor`
+  （见「坑」里面板写入记账那条）。上传上限 32 MB。
 - `src/client/**` 浏览器半边（React）：`index.tsx` 是插件入口（`apply(ctx)` + `inject = ["slots"]`
-  + 错误边界）、`panel.tsx` 面板视图、`state.ts` store 与归一化、`normalize.ts` 坏形状兜底、
-  `api.ts` 请求拼装/响应解析（读写两套）、`useChapterKeys.ts` 键盘导航、`styles.ts` 面板 CSS、`env.d.ts` 手写类型声明。
+  + 错误边界 + 把 `connection/reset`/`uiWorkspace.pickDirectory` 交给 `attachClientOps`）、
+  `panel.tsx` 面板外壳（顶栏 + 工作区菜单 + 九个 tab 的写作视图）、`state.ts` store（工作区启动 →
+  作品 → 各 tab 取数/写入、落盘选择、搜索防抖、6 秒轻量指纹轮询做自动更新检测）、`startup.ts`
+  （启动策略：空工作区自动建默认作品与第一章）、`normalize.ts` 坏形状兜底、`api.ts` 12 条路由的
+  请求拼装/响应解析、`kit.tsx` 复用小组件、`views/*.tsx` 八个管理 tab（settings/lore/characters/
+  sources/presets/state/skills/export）、`useChapterKeys.ts` 键盘导航、`styles.ts` 面板 CSS、
+  `env.d.ts` 手写类型声明。
   两个插槽：`sidebar.panellist`（图标）与 `main`（面板，`key` 与侧栏 `id` 必须一致——那是两者唯一的联系）。
 - `src/tools/<name>.ts` 一个工具一个文件，`src/tools/index.ts` 注册；`src/tools/shared.ts` 放统一输出
   形状（`TEXT_OUTPUT`/`textRender`）、`lines`/`preview`/`requireFields` 与 `ToolDeps`
@@ -182,18 +192,24 @@ npm run test:perf                   # 性能探针（带 ctx.fs 调用计数）
   `routeLinked` 去应用安装里找它们）。
 - **宿主给客户端的接口要 `ctx.inject(["connection"], …)`，不能在 `apply` 里直接 `ctx.get("connection")`**
   （实测踩到，且表现极难归因）：插件行在 loader 里比 Web 那几行**早**，而 `ctx.get` 是**只查一次、
-  拿不到就没了**——结果是三条 `/api/novel.*` 路由永远不注册，面板每次取数都 404，
+  拿不到就没了**——结果是所有 `/api/novel.*` 路由永远不注册，面板每次取数都 404，
   **而宿主工具一切正常**（`novel_*` 能用、`/novel` 能用），现场看起来像"面板坏了"。
   `ctx.inject` 是软挂载：服务还不存在时把回调排队，等 provide 之后执行。
   同一条形状的坑在 skills / commands / systemPrompt 上已经各踩过一次。
-- **`/api/novel.*` 的 cwd 白名单是安全边界，别简化**：HTTP 请求**没有会话上下文**，工作目录只能由
-  前端告知；"前端说什么就信什么"等于把任意目录读取开放给任何拿到会话 cookie 的页面。
-  所以 `NovelStore.workspaceOf` 只认 `remember()` 记过的「本进程里真会话用过的工作目录」，
-  且复用的是**当初那个真 Session 对象**——`ctx.sandboxPolicy.resolve({ session })` 要读会话的
-  `snapshotEvents()`，喂 `{ header: { cwd } }` 的伪造体会直接 `TypeError`，三条路由全 500/400
-  （`npm run test:sandbox` 守着这条）。白名单为空时回 **403 `unknown_workspace`** 并告诉用户
-  "先跑一次 novel_* 工具"，而不是猜一个目录去读。前端把这条 403 翻成可读的中文提示
-  （`src/client/state.ts` 的 `describe`）——首次打开看到它是**设计如此**，不是故障。
+- **面板启动走「先问工作区」，别退回"先跑一次工具"**：`/api/novel.workspace` 是唯一不需要
+  工作区的路由（列 DSH 工作区登记表 + 本进程会话用过的目录 + 可用的添加入口）。此后前端只带
+  工作区 id/路径，宿主 `NovelStore.bindWorkspace` 判定：登记表 id → 本进程真会话目录 → 活会话目录；
+  未登记路径 **403 `unknown_workspace`**。**别再**把"白名单为空"当成"没跑过工具"——
+  那是旧版的设计，现在空列表意味着**这个 DSH 里确实没有工作区**，面板会显示入口页。
+  没有活会话时用真 `Session`（`Session.create`，空日志）当沙箱策略的输入：
+  `sandboxPolicy.resolve` 要读 `snapshotEvents()`，`{header:{cwd}}` 伪体会直接 `TypeError`
+  （`npm run test:sandbox` 守着这条）。合成会话按目录缓存、mode 是部署默认，插件不给自己提权。
+- **点侧栏图标就要能开写**（`startup.ts` + `loadProjects` 的自动分支）：工作区里
+  `projects.length === 0 && unreadable.length === 0` 时，面板自动 `createProject`（默认名
+  `未命名作品`）+ `createChapter`（`第一章`），再递归取列表并置 `autoStarted`，面板据此把空章
+  直接打开成编辑器。**不能**在 `unreadable` 非空时自动建（会把坏作品的报错盖住）；每个工作区
+  只试一次，失败就退回手动「新建作品」表单；自动建成功后书名可在「作品」tab 改。
+  `autoStarted` 是一次性标志，面板消费后立刻 `clearAutoStarted`，避免之后刷新又强行进编辑态。
 - **`scripts/restore-desktop-bundle.ps1` 必须存成 UTF-8 带 BOM**：本机只有 Windows PowerShell 5.1
   （装了 pwsh 7 之后 DSH 的执行器才会用它；执行器解析顺序是 `%ProgramFiles%\PowerShell\7\pwsh.exe` →
   PATH → 5.1）。5.1 按 ANSI 解码无 BOM 的脚本，中文注释会让它直接报语法错；用编辑工具改完这个文件
@@ -223,7 +239,7 @@ npm run test:perf                   # 性能探针（带 ctx.fs 调用计数）
   （本地后端要求先读后写），所以 `fsx.ts` 先 `stat`：已存在用 `replaceIfVersion`（带 stale 校验），
   不存在用 `createIfAbsent`，写完 `emit('fs/observed')` 并**把触发调用的 exec 作为第三参传入**
   （`FsSession.actor`）——observation policy 只对能解析出 session 的 actor 记录观察
-  （`if (owner) this.set(...)`，owner 取自 `actor?.agent?.session`，0.2.1-rc.2 仍然如此），不传就等于
+  （`if (owner) this.set(...)`，owner 取自 `actor?.agent?.session`，0.2.2-rc.5 仍然如此），不传就等于
   这些写入对「先读后写」策略不存在，首方 `write`/`edit` 之后会被要求先读一遍。`writeText` 的第五参
   是 `SandboxExecutionPolicy`：**会话策略要透传**（`ctx.get('sandboxPolicy')?.resolve({ session })`），
   不传则 fs 后端退回部署默认（`dsh-fs-sandbox` 里 `sandboxPolicy ?? ctx.sandboxPolicy.resolve()`）。
@@ -382,9 +398,9 @@ npm run test:perf                   # 性能探针（带 ctx.fs 调用计数）
   这是 §2.2 的口径：停下来的条件是"正文写不出来"，所以重写必须有次数上限，而"模型自己数"记不住。
 - **面板写入的五条口径**（客户端半边从只读改成能写之后新增的，每条都有测试钉着）：
   ① **记账**：HTTP 路由没有 exec，但「先读后写」策略取 owner 的方式是 `actor?.agent?.session`
-  （`dsh-fs-observation-policy/lib/index.js:29`），所以 `NovelStore.writeWorkspaceOf` 用白名单里
-  **当初那个真 Session 对象**现造一个 `{ agent: { session } }` 当 actor——面板写入因此与工具写入走
-  同一条记账路径，模型之后可以直接写、不需要先读一遍。**别**退回"面板是例外"那种口径。
+  （`dsh-fs-observation-policy/lib/index.js:29`），所以 `bindWorkspace(..., write=true)` 会把
+  **绑定的那个真 Session** 放进 `actor`。有活会话时与工具写入完全同一条路径；没有时是合成会话
+  （记在它自己名下，模型之后写同一文件会被要求先读——安全的失败方向）。**别**退回"面板是例外"。
   ② **保存用内容级 CAS**：`ctx.fs` 的版本是不透明对象，要经 HTTP 序列化再送回来不值当；面板把它
   **加载时读到的那份文本**回传，`writeChapterBodyIfUnchanged` 先比对、再用**同一次读**的 basis 写入
   ——两层都成立，冲突时 409、磁盘不动、草稿留在编辑器里。
@@ -394,7 +410,12 @@ npm run test:perf                   # 性能探针（带 ctx.fs 调用计数）
   会把它悄悄丢掉（`sec-fetch-site` 反而留得住），所以测"跨源被拒"只能自己造一个像 Request 的对象。
   ⑤ **一个 path 只注册一次**：`connection.fetch.register` 的 `path` 是精确匹配的键，第二次注册会把
   第一次**覆盖**掉（那样 GET 会神秘消失），所以读写在同一条注册里按 method 分流；
-  上传分支按 `content-type` 分流（JSON 的卡也要用非 `application/json` 送过去，那才是"传文件字节"）。
+  上传分支按 `content-type` 分流（JSON 的卡也要用非 `application/json` 送过去，那才是"传文件字节"；
+  面板的 `upload()` 一律发 `application/octet-stream`）。
+  ⑥ **工作区切换的两处坑**（真浏览器里踩到的）：`activateWorkspace` 的 stale 判定写成
+  `token === version.current`（反了）会让每次切换都静默停在骨架屏；新建工作区后不能立刻用
+  `selectWorkspace(id)`——`stateRef` 还是旧列表，查不到就静默不动。所以创建流程直接把新
+  `WorkspaceInfo` 交给 `activateWorkspace`。
 - **带参数的斜杠命令在 Web 端要按两次回车**（第一次真浏览器验证就抓到这条）：首方
   `dsh-client-ui-commands/lib/client.js` 的 `matchEnter` 对**声明了 `input`** 的命令返回的是
   **claim**（"认领这个命令、等参数"），不是执行——`if (desc.input !== void 0) return { claim: … }`。
@@ -418,7 +439,8 @@ npm run test:perf                   # 性能探针（带 ctx.fs 调用计数）
   实测结果（真卡）：356 条 → 保留 342 条（空条目丢弃）、设定 140 / 角色 188 / 玩法 11 / 状态 2 / 素材 1，
   123 ms 完成；**`[initvar]` 与 `变量列表` 没有被误当词条**。
   两个待跟进：① 规则条目现在也进了世界书（带 `channel=gameplay` / `constant`），注入策略见「Lorebook 注入语义」；
-  ② 面板上传上限 `MAX_UPLOAD_BYTES = 8 MB` **会拒掉这张 10.25 MB 的卡**（工具路径没有这个限制）。
+  ② 面板上传上限已从 8 MB 提到 **32 MB**（这张 10.25 MB 的卡现在能直接从面板传）；更大的卡仍会被
+  `MAX_UPLOAD_BYTES` 拒掉（工具路径没有这个限制）。
 '
 - **写作预设**：`presetImport.ts` 按字段特征识别裸预设（`content`→system、`story_string`→context、
   `input_sequence`→instruct），含 `context`/`sysprompt`/`instruct` 子对象则当合订信封；reasoning 直接
@@ -471,9 +493,10 @@ npm run test:perf                   # 性能探针（带 ctx.fs 调用计数）
   （`ChapterMeta.wordsCache`，一次 `listDir` 拿全目录大小），不再读遍全书：实测 300 章
   从 923/929 次 `ctx.fs` 调用降到 15/29 次。`novel_chapter action=list` **不走缓存**，
   它按 README 的承诺重新读文件。
-- **面板还没做的**：项目设定（简介 / 世界观 / 写作要求 / 大纲 / 标题）没有面板入口——目前只有
-  **全书目标字数**能改；角色卡头像只显示"有 / 没有"，不渲染图片；lorebook（词条）没有面板；
-  面板**不自动刷新**（模型写完不会跳提示，点「刷新」或重开面板；`connection/reset` 会重取）。
+- **面板还没做的**：**没有文件级推送**（自动检测是 6 秒一次的轻量指纹轮询；作品/词条/预设/状态/技能
+  这些带表单的 tab 检测到更新只亮「有更新」，不自动重载表单）；大列表没有虚拟滚动（几百条词条/
+  资料源条目会慢，资料源按 300 条截断提示）；正文编辑器没有 Markdown 预览；头像只能看、不能换；
+  `outline.md` 细纲仍只有文件入口。
   这几条 README 的「还没做（面板侧）」里有对应说明，改到附近时顺手评估。
 - **从未跑过真实模型会话**：全部验证都在工具层，不调模型——技能路由、简报实际 token 量、
   模型会不会滥用 `action=write` 都还没有证据。**自检那条链路只证到了插件这一半**：
@@ -486,18 +509,28 @@ npm run test:perf                   # 性能探针（带 ctx.fs 调用计数）
   所以模型想找第 3 章埋的伏笔时只能自己 `action=search` 或 `read`。
   公开分发形态（npm 发布 + `dsh.compatibility`）也没做——注意 `dsh.compatibility` 这个字段
   **在 DSH 里并不存在**（实测全 asar 零命中），真机制是 `peerDependencies` 的版本区间 +
-  profile 的 `compatibility.json` 例外表，本包现在全是 `"*"`，`0.2.1-rc.2` 下已通过（`0.2.0-rc.2` 也验过）。
-- **面板已在真浏览器里跑通（`nn` + `dsh web`），但还没在 `desktop` profile 里过一遍**：
+  profile 的 `compatibility.json` 例外表，本包现在全是 `"*"`，`0.2.2-rc.5` 下已通过
+  （`0.2.2-rc.3`、`0.2.2-rc.1`、`0.2.1-rc.2`、`0.2.0-rc.2` 也验过）。
+- **面板已在 `nn` 与 `desktop` 两个 profile 里跑通过**：
   实测流程（可复用）：`dsh --profile nn --host 127.0.0.1 --port <p> --no-open`（它会打印**带 token 的 URL**，
-  不带 token 访问只会拿到 401）→ 在会话里跑一次 `novel_*` 工具或 `/novel` 预热工作目录 →
-  侧栏出现 NovelNovel 图标，点开有数据（本次用的是演示工作区：3 章 + 4 张卡 + 3 条词条）。
+  不带 token 访问只会拿到 401）→ **直接点侧栏 NovelNovel**（不需要先跑工具/输入 prompt）→
+  面板自己列出工作区并打开当前作品。这次在真浏览器里跑过：建作品、切作品（会同步
+  `workspace.activeProject`）、写章节正文、改作品设定、加词条、存状态、导入/删除技能、导出；
+  以及用 Chrome CDP（`--headless=new --remote-debugging-port`，Node 直连 WebSocket，**不需要装
+  Playwright**）做的"新建工作区 → 切换 → 切回"与"删除作品"点击链路。
+  `desktop` profile 里也验过：宿主工具/技能与客户端两个插槽（`sidebar.panellist` + `main`）都注册为
+  active，**不需要完全重启**（`internal/plugin` 的增量扫描会拾取 rebuilt 产物/新 bundle 行）。
   服务端那一半**不带浏览器也能核**：`GET /` 里 `globalThis["__DSH_BOOT__"]` 的本包那一行有 `url` 与 `rev`
   （宿主自己算好的，**别照 `dsh-novel` 那个探针自己算**——算法对不上），取那个 url 应返回
   `window.__ModuleLoader__.load({ id: "dsh-novelnovel", … })`，且与 `lib/client.js` **逐字节一致**
   （只多一行宿主的 `sourceMappingURL`）；`dsh --profile nn --dump-config` 可核宿主半边在组合里
   （`# == dsh-novelnovel`）。这几条以后每次改客户端半边都值得重跑一遍。
-  **剩下没做的**：`desktop` profile（装进去 → 完全重启应用 → 侧栏出现，`scripts/restore-desktop-bundle.ps1`
-  就是为它写的），以及真机观感——比如行内按钮是"悬停/选中才出现"，触屏上的手感没验过。
+  **升级 DSH 后要复核 desktop 的 bundle 行**：0.2.2-rc.1 → rc.3 升级后依赖还在、`dsh.profile.bundles`
+  里的 `dsh-novelnovel` 被移除了（插件因此不加载）；rc.3 → rc.5 没有再摘，但每次升级后仍要确认。
+  此时 `dsh plugin --profile desktop add` 只会说
+  "Already up to date"、**不会把 bundle 加回来**——要么在 Plugins 页重新启用，要么按
+  `desktop/package.json` 的 bundles 手工补一行（UTF-8 无 BOM），再确认插槽。
+  **剩下没做的**：真机观感——比如行内按钮是"悬停/选中才出现"，触屏上的手感没验过。
 
 ## 参考
 

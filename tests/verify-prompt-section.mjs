@@ -33,6 +33,7 @@ const check = (label, ok, extra = "") => {
 const { Context } = await load("@deepseek-ai/cordis");
 const { default: SystemPrompt } = await load("@deepseek-ai/dsh-system-prompt");
 const { default: ToolRuntime } = await load("@deepseek-ai/dsh-tools");
+const NativeToolExecutor = await load("@deepseek-ai/dsh-tool-executor-native");
 const { default: LocalFileSystem } = await load("@deepseek-ai/dsh-fs-local");
 const { default: SkillRegistry } = await load("@deepseek-ai/dsh-skill");
 const { default: SandboxPolicy } = await load("@deepseek-ai/dsh-sandbox-policy");
@@ -45,6 +46,8 @@ await ctx.plugin(SessionProjection);
 await ctx.plugin(SandboxPolicy);
 await ctx.plugin(SystemPrompt);
 await ctx.plugin(ToolRuntime);
+// 0.2.2 起执行器独立成包；提示词组装要读工具投影，没有执行器会直接抛
+await ctx.plugin(NativeToolExecutor);
 await ctx.plugin(LocalFileSystem, { cwd: workspace });
 await ctx.plugin(SkillRegistry);
 ctx.sandboxPolicy.resolve = () => ({ mode: "danger-full-access", workspaceRoot: workspace });

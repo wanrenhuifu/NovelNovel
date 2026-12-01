@@ -69,6 +69,7 @@ console.log("--- 真 harness 里注册出来的技能 ---");
 const { Context } = await load("@deepseek-ai/cordis");
 const { default: SystemPrompt } = await load("@deepseek-ai/dsh-system-prompt");
 const { default: ToolRuntime } = await load("@deepseek-ai/dsh-tools");
+const NativeToolExecutor = await load("@deepseek-ai/dsh-tool-executor-native");
 const { default: LocalFileSystem } = await load("@deepseek-ai/dsh-fs-local");
 const { default: SkillRegistry } = await load("@deepseek-ai/dsh-skill");
 
@@ -79,6 +80,8 @@ mkdirSync(join(workspace, ".git"), { recursive: true });
 const ctx = new Context();
 await ctx.plugin(SystemPrompt);
 await ctx.plugin(ToolRuntime);
+// 0.2.2 起执行器独立成包；技能列表投影也要它
+await ctx.plugin(NativeToolExecutor);
 await ctx.plugin(LocalFileSystem, { cwd: workspace });
 await ctx.plugin(SkillRegistry);
 await ctx.plugin(await load("dsh-novelnovel"));

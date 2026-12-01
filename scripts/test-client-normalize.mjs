@@ -25,7 +25,14 @@ const built = await build({
 });
 writeFileSync(outfile, built.outputFiles[0].text);
 
-const { normalizeChapters, normalizeLorebook, normalizeDetail } = await import(pathToFileURL(outfile).href);
+const {
+  normalizeChapters,
+  normalizeLorebook,
+  normalizeDetail,
+  normalizeState,
+  normalizeStoredSource,
+  normalizeWorkspaceListing,
+} = await import(pathToFileURL(outfile).href);
 rmSync(outfile, { force: true });
 
 let passed = 0;
@@ -117,6 +124,43 @@ check("详情 project 不是对象 → null", normalizeDetail({ project: "坏" }
   const out = normalizeDetail({ project: { title: "只有标题" }, chapters: "坏", characters: null, lorebook: 42 });
   check("详情子字段全坏 → 空数组而不是抛错", out !== null && out.chapters.length === 0 && out.characters.length === 0 && out.lorebook.length === 0);
 }
+
+// ── 工作区列表：面板的启动入口，坏形状要给"空列表"而不是崩 ─────
+{
+  const out = normalizeWorkspaceListing({
+    workspaces: [
+      { id: "w1", path: "D:\\Novel", title: "", registered: "yes", status: "weird" },
+      null,
+    ],
+    active: { id: "w1" },
+    canCreate: 1,
+  });
+  check("工作区列表过滤坏条目", out.workspaces.length === 1 && out.workspaces[0].id === "w1");
+  check("工作区缺 title → 用路径兜底", out.workspaces[0].title === "D:\\Novel", out.workspaces[0].title);
+  check("工作区状态不认识 → unknown", out.workspaces[0].status === "unknown", out.workspaces[0].status);
+  check("canCreate 非布尔 → false", out.canCreate === false);
+  check("active 按 id 关联到完整条目", out.active?.id === "w1");
+}
+check("工作区列表 undefined → 空列表", normalizeWorkspaceListing(undefined).workspaces.length === 0);
+
+// ── 状态 / 资料源详情：同样只做展示，坏形状不能抛 ───────────────
+{
+  const state = normalizeState({ tree: [1, 2], rendered: 42, log: "坏" });
+  check("状态树非对象 → {}", Object.keys(state.tree).length === 0);
+  check("状态渲染非字符串 → 空串", state.rendered === "");
+  check("状态日志非数组 → []", state.log.length === 0);
+}
+{
+  const source = normalizeStoredSource({
+    record: { id: "s1", name: "卡", counts: { lore: 2, bad: "x" } },
+    payload: { entries: [{ name: "灯", content: "灯规" }, null], notes: [1, "注"] },
+  });
+  check("资料源坏条目被过滤", source.payload.entries.length === 1);
+  check("资料源正文保留", source.payload.entries[0].content === "灯规");
+  check("资料源 counts 只留数字", source.record.counts.lore === 2 && source.record.counts.bad === undefined);
+  check("资料源 notes 过滤非字符串", JSON.stringify(source.payload.notes) === JSON.stringify(["注"]));
+}
+check("资料源 undefined → null", normalizeStoredSource(undefined) === null);
 
 console.log(`\n${failed === 0 ? "全部通过" : `${String(failed)} 项失败`}：${String(passed + failed)} 项检查`);
 process.exit(failed === 0 ? 0 : 1);

@@ -73,12 +73,20 @@ ctx.sandboxPolicy.resolve = () => ({ mode: "danger-full-access", workspaceRoot: 
 await ctx.plugin(await load("dsh-novelnovel"));
 await new Promise((resolve) => setTimeout(resolve, 200));
 
-check("四条路由都注册了", routes.size === 4, [...routes.keys()].join(", "));
+check("12 条路由都注册了", routes.size === 12, [...routes.keys()].join(", "));
 for (const path of [
+  "/api/novel.workspace",
   "/api/novel.projects",
   "/api/novel.project",
+  "/api/novel.revision",
   "/api/novel.chapter",
   "/api/novel.character",
+  "/api/novel.lorebook",
+  "/api/novel.preset",
+  "/api/novel.source",
+  "/api/novel.state",
+  "/api/novel.skill",
+  "/api/novel.export",
 ]) {
   check(`路由 ${path} 存在`, routes.has(path));
 }
@@ -515,6 +523,36 @@ console.log("--- 写路由：角色卡 ---");
   const cardId = detail.body?.data?.characters?.[0]?.id;
   check("详情里能看到这张卡", typeof cardId === "string", String(cardId));
 
+  const cardDetail = await hit("/api/novel.character", { project: projectId, detail: cardId });
+  check(
+    "角色详情按需取全文",
+    cardDetail.status === 200 && cardDetail.body?.data?.character?.name === "路由卡",
+    `${String(cardDetail.status)} ${String(cardDetail.body?.error?.message ?? "")}`,
+  );
+  const cardUpdate = await send(
+    "/api/novel.character",
+    { project: projectId },
+    {
+      action: "update",
+      character: cardId,
+      patch: { name: "路由卡改", description: "面板改过的描述", personality: "冷静" },
+    },
+  );
+  check(
+    "角色字段更新 → 200",
+    cardUpdate.status === 200 && cardUpdate.body?.data?.character?.name === "路由卡改",
+    `${String(cardUpdate.status)} ${String(cardUpdate.body?.error?.message ?? "")}`,
+  );
+  const png = await routeFetchBinary("/api/novel.character", {
+    project: projectId,
+    card: cardId,
+  });
+  check(
+    "再导出 PNG → image/png 且有字节",
+    png.status === 200 && png.contentType.startsWith("image/png") && png.bytes > 100,
+    `${String(png.status)} ${png.contentType} ${String(png.bytes)}`,
+  );
+
   const off = await send(
     "/api/novel.character",
     { project: projectId },
@@ -612,6 +650,307 @@ console.log("--- 写路由：安全 ---");
     "这不是 JSON",
   );
   check("坏 body → 400（不是 500）", badBody.status === 400, String(badBody.status));
+}
+
+// ── 工作区启动：不需要先跑任何 novel_* 工具 ──────────────────────────
+// 旧版面板必须先在会话里调用一次工具才有 cwd 白名单；现在先问 /api/novel.workspace，
+// 由 DSH 的工作区登记表决定，且没有活会话的工作区会得到一个合成 Session（空日志）。
+console.log("--- 工作区启动（无前置工具调用）---");
+{
+  const { mkdtempSync: makeTemp } = await import("node:fs");
+  const emptyWorkspace = makeTemp(join(tmpdir(), "nn-empty-ws-"));
+  const entity = {
+    id: "ws-empty",
+    path: emptyWorkspace,
+    title: "空工作区",
+    status: async () => "ok",
+  };
+  ctx.provide("workspaceRegistry", {
+    get: (id) => (id === entity.id ? entity : undefined),
+    list: () => [entity],
+    create: async (path) => {
+      // 与真 registry 一致：只接受已存在目录
+      if (!existsSync(path)) throw new Error(`ENOENT: no such directory, ${path}`);
+      return { ...entity, id: "ws-created", path, title: "新工作区" };
+    },
+    resolveByPath: async (path) => (path === emptyWorkspace ? entity : undefined),
+  });
+
+  const listing = await hit("/api/novel.workspace");
+  check("workspace 列表不需要工作区上下文", listing.status === 200, String(listing.status));
+  check(
+    "列表里能看到登记过的工作区",
+    listing.body?.data?.workspaces?.some((item) => item.id === "ws-empty"),
+    JSON.stringify(listing.body?.data?.workspaces),
+  );
+  check("canCreate 反映登记表存在", listing.body?.data?.canCreate === true);
+
+  const empty = await hit("/api/novel.projects", { workspace: "ws-empty" });
+  check(
+    "没有活会话的工作区也能读（合成 Session）",
+    empty.status === 200 && empty.body?.data?.projects.length === 0,
+    `${String(empty.status)} ${String(empty.body?.error?.code ?? "")}`,
+  );
+  check(
+    "回显绑定到的工作区",
+    empty.body?.data?.workspace?.id === "ws-empty",
+    JSON.stringify(empty.body?.data?.workspace),
+  );
+
+  const made = await send("/api/novel.projects", { workspace: "ws-empty" }, { action: "create", title: "面板新书" });
+  check("在工作区里新建作品 → 201", made.status === 201, `${String(made.status)} ${String(made.body?.error?.message ?? "")}`);
+  check(
+    "文件真的落在这个工作区里",
+    existsSync(join(emptyWorkspace, ".novelnovel", "projects", made.body?.data?.projectId ?? "?", "project.json")),
+    join(emptyWorkspace, ".novelnovel"),
+  );
+
+  const added = await send("/api/novel.workspace", {}, { action: "create", path: emptyWorkspace });
+  check("登记一个新工作区 → 201", added.status === 201, `${String(added.status)} ${String(added.body?.error?.message ?? "")}`);
+  const badPath = await send("/api/novel.workspace", {}, {
+    action: "create",
+    path: "Z:\\definitely-not-a-directory",
+  });
+  check(
+    "登记不存在的目录 → 400（不是插件内部错误）",
+    badPath.status === 400,
+    `${String(badPath.status)} ${String(badPath.body?.error?.code ?? "")}`,
+  );
+  rmSync(emptyWorkspace, { recursive: true, force: true });
+}
+
+// ── 词条 / 预设 / 状态 / 技能 / 导出：面板的写路由 ─────────────────
+console.log("--- 词条 / 预设 / 状态 / 技能 / 导出 ---");
+{
+  const revBefore = await hit("/api/novel.revision", { project: projectId });
+  check(
+    "修订指纹可读（自动刷新检测）",
+    revBefore.status === 200 && typeof revBefore.body?.data?.revision === "string",
+    `${String(revBefore.status)} ${String(revBefore.body?.data?.revision)}`,
+  );
+  const loreAdd = await send(
+    "/api/novel.lorebook",
+    { project: projectId },
+    { action: "add", name: "面板词条", keys: "灯,雾", content: "面板写进来的设定。" },
+  );
+  check("词条新增 → 201", loreAdd.status === 201, `${String(loreAdd.status)} ${String(loreAdd.body?.error?.message ?? "")}`);
+  const revAfter = await hit("/api/novel.revision", { project: projectId });
+  check(
+    "写盘后指纹变化",
+    revAfter.body?.data?.revision !== revBefore.body?.data?.revision,
+    `${String(revBefore.body?.data?.revision)} → ${String(revAfter.body?.data?.revision)}`,
+  );
+  const loreList = await hit("/api/novel.lorebook", { project: projectId });
+  const entry = loreList.body?.data?.entries?.find((item) => item.name === "面板词条");
+  check("词条列表能读到（含正文）", typeof entry?.content === "string", JSON.stringify(entry)?.slice(0, 80));
+  const loreToggle = await send(
+    "/api/novel.lorebook",
+    { project: projectId },
+    { action: "toggle", entry: entry?.id },
+  );
+  check("词条启停 → 200", loreToggle.status === 200, String(loreToggle.status));
+  const loreRemove = await send(
+    "/api/novel.lorebook",
+    { project: projectId },
+    { action: "remove", entry: entry?.id, confirm: true },
+  );
+  check("词条删除（带确认）→ 200", loreRemove.status === 200, String(loreRemove.status));
+
+  const presetAdd = await send(
+    "/api/novel.preset",
+    { project: projectId },
+    { action: "add", name: "面板预设", systemPrompt: "你是说书人。" },
+  );
+  check("预设手写新增 → 201", presetAdd.status === 201, `${String(presetAdd.status)} ${String(presetAdd.body?.error?.message ?? "")}`);
+  const presetList = await hit("/api/novel.preset", { project: projectId });
+  const preset = presetList.body?.data?.presets?.find((item) => item.name === "面板预设");
+  check("预设列表只有摘要（不整份下发模板）", preset !== undefined && preset.systemPrompt === undefined);
+  const presetRead = await hit("/api/novel.preset", { project: projectId, preset: preset?.id });
+  check(
+    "预设详情按需取全文",
+    presetRead.status === 200 && presetRead.body?.data?.preset.systemPrompt === "你是说书人。",
+    String(presetRead.status),
+  );
+  const presetRemove = await send(
+    "/api/novel.preset",
+    { project: projectId },
+    { action: "remove", preset: preset?.id, confirm: true },
+  );
+  check("预设删除 → 200", presetRemove.status === 200, String(presetRemove.status));
+
+  // 预设文件上传（不是 JSON 操作体）：路由按 ?upload=1 分流
+  const presetPack = JSON.stringify({
+    name: "上传预设",
+    content: "你是上传进来的说书人。",
+  });
+  const presetImport = await send(
+    "/api/novel.preset",
+    { project: projectId, upload: "1" },
+    presetPack,
+  );
+  check(
+    "预设文件上传 → 201",
+    presetImport.status === 201 &&
+      presetImport.body?.data?.preset?.name === "上传预设",
+    `${String(presetImport.status)} ${String(presetImport.body?.error?.message ?? "")}`,
+  );
+  const badPreset = await send(
+    "/api/novel.preset",
+    { project: projectId, upload: "1" },
+    "this is not a preset",
+  );
+  check(
+    "下载的预设不是 JSON → 400（不是内部错误）",
+    badPreset.status === 400,
+    `${String(badPreset.status)} ${String(badPreset.body?.error?.code ?? "")}`,
+  );
+
+  // 资料源上传：一张带 character_book 的 V2 卡
+  const sourceCard = JSON.stringify({
+    spec: "chara_card_v2",
+    spec_version: "2.0",
+    data: {
+      name: "路由资料卡",
+      description: "一张用于路由测试的卡。",
+      character_book: {
+        entries: [
+          { keys: ["灯"], content: "灯是这条街的暗号。", enabled: true, name: "灯的暗号" },
+        ],
+      },
+    },
+  });
+  const sourceImport = await send(
+    "/api/novel.source",
+    { project: projectId, upload: "1", filename: "route-card.json" },
+    sourceCard,
+  );
+  check(
+    "资料源上传 → 201 且拆出条目",
+    sourceImport.status === 201 && sourceImport.body?.data?.record?.name === "路由资料卡",
+    `${String(sourceImport.status)} ${String(sourceImport.body?.error?.message ?? "")}`,
+  );
+  const sources = await hit("/api/novel.source", { project: projectId });
+  const sourceRecord = sources.body?.data?.sources?.find((item) => item.name === "路由资料卡");
+  check("资料源列表能读到", sourceRecord !== undefined, JSON.stringify(sources.body?.data?.sources));
+  const sourceDetail = await hit("/api/novel.source", { project: projectId, source: sourceRecord?.id });
+  check(
+    "资料源详情带回通道与条目",
+    sourceDetail.status === 200 &&
+      sourceDetail.body?.data?.payload?.entries?.some((item) => item.name === "灯的暗号"),
+    `${String(sourceDetail.status)}`,
+  );
+
+  // 技能包上传：导入 → 列表 → 删除（删除的是插件导入的那份）
+  const skillPack = JSON.stringify({
+    name: "路由技能包",
+    skills: [
+      {
+        name: "route-craft",
+        description: "A route-test skill.",
+        content: "# Route craft\n\nWrite one line.",
+      },
+    ],
+  });
+  const skillImport = await send("/api/novel.skill", { upload: "1" }, skillPack);
+  check(
+    "技能包上传 → 201",
+    skillImport.status === 201 &&
+      skillImport.body?.data?.written?.some((item) => item.name === "route-craft"),
+    `${String(skillImport.status)} ${String(skillImport.body?.error?.message ?? "")}`,
+  );
+  const skillList = await hit("/api/novel.skill", {});
+  check(
+    "技能列表读到刚导入的技能",
+    skillList.body?.data?.skills?.some((item) => item.name === "route-craft" && item.imported !== undefined),
+    JSON.stringify(skillList.body?.data?.skills),
+  );
+  const skillExport = await send(
+    "/api/novel.skill",
+    {},
+    { action: "export", name: "route-craft" },
+  );
+  check(
+    "导出技能包 → 200 且带回包内容",
+    skillExport.status === 200 &&
+      skillExport.body?.data?.pack?.skills?.[0]?.name === "route-craft",
+    `${String(skillExport.status)} ${String(skillExport.body?.error?.message ?? "")}`,
+  );
+  const skillRemove = await send(
+    "/api/novel.skill",
+    {},
+    { action: "remove", name: "route-craft", confirm: true },
+  );
+  check("删除导入的技能 → 200", skillRemove.status === 200, String(skillRemove.status));
+
+  const stateSet = await send(
+    "/api/novel.state",
+    { project: projectId },
+    { action: "set", tree: { 世界: { 当前时间: "夜里" } } },
+  );
+  check("状态树整体替换 → 200", stateSet.status === 200, `${String(stateSet.status)} ${String(stateSet.body?.error?.message ?? "")}`);
+  const stateRead = await hit("/api/novel.state", { project: projectId });
+  check(
+    "状态读回渲染文本",
+    stateRead.status === 200 && String(stateRead.body?.data?.rendered).includes("当前时间"),
+    String(stateRead.body?.data?.rendered),
+  );
+  const stateClear = await send(
+    "/api/novel.state",
+    { project: projectId },
+    { action: "clear", confirm: true },
+  );
+  check("状态清空 → 200", stateClear.status === 200, String(stateClear.status));
+
+  const skills = await hit("/api/novel.skill", {});
+  check("技能列表 → 200", skills.status === 200 && Array.isArray(skills.body?.data?.skills), String(skills.status));
+
+  const exported = await routeFetchText("/api/novel.export", { project: projectId, format: "md" });
+  check(
+    "导出 Markdown → 200 且带正文",
+    exported.status === 200 && exported.text.includes("第一章"),
+    `${String(exported.status)} ${exported.text.slice(0, 40)}`,
+  );
+  const backup = await routeFetchText("/api/novel.export", { project: projectId, format: "backup" });
+  check(
+    "导出备份 → 200 且是 JSON",
+    backup.status === 200 && backup.text.includes('"novelnovel-backup"'),
+    `${String(backup.status)}`,
+  );
+  const writeExport = await send(
+    "/api/novel.export",
+    { project: projectId },
+    { action: "export", format: "md" },
+  );
+  check(
+    "导出到 exports/ → 201 且文件存在",
+    writeExport.status === 201 &&
+      typeof writeExport.body?.data?.path === "string" &&
+      existsSync(join(workspace, writeExport.body.data.path)),
+    `${String(writeExport.status)} ${String(writeExport.body?.error?.message ?? "")}`,
+  );
+}
+
+/** 取一条原样响应（导出的二进制/文本分支不是 JSON） */
+async function routeFetchText(path, params = {}) {
+  const route = routes.get(path);
+  const url = new URL(`http://localhost${path}`);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+  const response = await route.fetch(new Request(url));
+  return { status: response.status, text: await response.text() };
+}
+
+/** 取二进制响应（头像 / 再导出的 PNG） */
+async function routeFetchBinary(path, params = {}) {
+  const route = routes.get(path);
+  const url = new URL(`http://localhost${path}`);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+  const response = await route.fetch(new Request(url));
+  const buffer = await response.arrayBuffer();
+  return {
+    status: response.status,
+    contentType: response.headers.get("content-type") ?? "",
+    bytes: buffer.byteLength,
+  };
 }
 
 rmSync(workspace, { recursive: true, force: true });

@@ -60,11 +60,12 @@ export function useChapterKeys(
   chapters: readonly ChapterRef[],
   currentId: string | null,
   onSelect: (id: string) => void,
+  enabled = true,
 ): { rootRef: (node: HTMLElement | null) => void } {
   // 用 ref 持有最新值：effect 因此不必依赖 chapters/currentId——
   // 列表每次渲染都是新数组引用，直接进依赖会反复解绑重绑
-  const latest = useRef({ chapters, currentId, onSelect });
-  latest.current = { chapters, currentId, onSelect };
+  const latest = useRef({ chapters, currentId, onSelect, enabled });
+  latest.current = { chapters, currentId, onSelect, enabled };
 
   // 面板根节点：按键只在这个子树里才处理。挂在 window 上会抢走
   // 页面其他地方的 ↑/↓（连滚动都没了）和裸 j/k。
@@ -83,7 +84,8 @@ export function useChapterKeys(
       // 焦点不在本面板内：不响应（页面别处可能正要滚动或用 j/k）
       if (target !== null && !root.contains(target)) return;
 
-      const { chapters: list, currentId: current, onSelect: select } = latest.current;
+      const { chapters: list, currentId: current, onSelect: select, enabled: active } = latest.current;
+      if (!active) return;
       const next = nextChapterId(list, current, step);
       if (next === null) return;
       event.preventDefault();

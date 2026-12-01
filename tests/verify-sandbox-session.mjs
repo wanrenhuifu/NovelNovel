@@ -34,6 +34,7 @@ await ctx.plugin(SessionProjection);
 await ctx.plugin(SandboxPolicy);
 await ctx.plugin(LocalFileSystem, { cwd: process.cwd() });
 check("真实 sandboxPolicy 已挂载", typeof ctx.sandboxPolicy?.resolve === "function");
+const realResolve = ctx.sandboxPolicy.resolve.bind(ctx.sandboxPolicy);
 
 const outfile = join(repo, ".novelnovel-store-probe.mjs");
 await build({
@@ -107,6 +108,38 @@ check(
   emptyCwd.ephemeral === true,
   JSON.stringify(emptyCwd.ephemeral),
 );
+
+// ── 5. 面板的合成 Session 必须能被**真品** policy 解析 ─────────────
+// 面板在"没有活会话的工作区"里用 Session.create 造空日志会话（见 NovelStore.panelSessionFor）。
+// 这条走真实的 override 读取（sessionProjections → session.snapshotEvents）。
+{
+  const { Session, SessionId, SESSION_FORMAT_VERSION } = await load("@deepseek-ai/dsh-session");
+  const id = SessionId(`panel-probe-${String(process.pid)}`);
+  const synthetic = Session.create(id, [], {
+    version: SESSION_FORMAT_VERSION,
+    id,
+    createdAt: Date.now(),
+    cwd: process.cwd(),
+    isSeeded: false,
+  });
+  let policy = null;
+  let error = null;
+  try {
+    policy = realResolve({ session: synthetic });
+  } catch (caught) {
+    error = caught;
+  }
+  check(
+    "合成 Session 能被真 sandboxPolicy 解析（面板无会话路径）",
+    error === null && policy?.workspaceRoot === process.cwd(),
+    error === null ? `workspaceRoot=${String(policy?.workspaceRoot)}` : String(error?.message ?? error),
+  );
+  check(
+    "合成 Session 的 mode 来自部署默认（不给自己提权）",
+    error === null && typeof policy?.mode === "string",
+    error === null ? String(policy?.mode) : String(error?.message ?? error),
+  );
+}
 
 const failed = checks.filter((c) => !c.ok);
 for (const c of checks) console.log(`${c.ok ? "✓" : "✗"} ${c.name}${c.detail === undefined ? "" : `  (${c.detail})`}`);

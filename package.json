@@ -100,6 +100,7 @@
     "@deepseek-ai/cordis": "*",
     "@deepseek-ai/dsh-commands": "*",
     "@deepseek-ai/dsh-fs": "*",
+    "@deepseek-ai/dsh-session": "*",
     "@deepseek-ai/dsh-skill": "*",
     "@deepseek-ai/dsh-system-prompt": "*",
     "@deepseek-ai/dsh-tools": "*"

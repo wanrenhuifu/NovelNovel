@@ -89,7 +89,12 @@ console.log("--- 正常数据 ---");
     loading: false,
     projects: [project({})],
     activeId: "p1",
-    detail: detail({}),
+    detail: detail({
+      chapters: [
+        chapterSummary(),
+        chapterSummary({ id: "c2", title: "第二章 雨停", words: 9145 }),
+      ],
+    }),
     chapter: { id: "c1", title: "第一章 灯下", tags: ["伏笔"], words: 3200, content: "雨下了一整夜。", updatedAt: 0 },
     chapterId: "c1",
   });
@@ -171,6 +176,86 @@ console.log("--- 宿主持久化数据缺字段时不能崩 ---");
       ...overrides,
     });
     check(`${label} → 不崩`, out.error === undefined, out.error ?? "");
+  }
+}
+
+console.log("--- 九个 tab 都能渲染 ---");
+// 管理 tab 是后加的，单独一组夹具：详情里要有 presets / sources / progress / state / workspace，
+// 否则正是"面板上点一下 tab 就整块空白"的那类崩溃。
+{
+  const adminDetail = detail({
+    project: {
+      id: "p1",
+      title: "夜行者",
+      synopsis: "简介",
+      worldbuilding: "临江城",
+      authorNote: "冷峻",
+      outline: "全书梗概",
+      targetWords: 100000,
+      createdAt: 0,
+      updatedAt: 0,
+    },
+    presets: {
+      activeId: "pr1",
+      items: [
+        {
+          id: "pr1",
+          name: "古风预设",
+          kind: "system",
+          active: true,
+          systemChars: 12,
+          storyChars: 0,
+          createdAt: 0,
+        },
+      ],
+    },
+    sources: [
+      {
+        id: "s1",
+        kind: "card",
+        name: "资料卡",
+        enabled: true,
+        priority: 10,
+        originFile: "card.json",
+        originSize: 1024,
+        createdAt: 0,
+        counts: { lore: 2, style: 0, gameplay: 0, state: 0, cast: 0, material: 0 },
+      },
+    ],
+    progress: { total: 1, written: 1, next: null },
+    state: { keys: 1, updatedAt: 0 },
+    workspace: {
+      id: "w1",
+      path: "D:\\Novel",
+      title: "小说目录",
+      registered: true,
+      status: "ok",
+    },
+    charactersBroken: [],
+    orphanAvatars: [],
+  });
+  const tabs = [
+    ["settings", "作品设定"],
+    ["lore", "世界观词条"],
+    ["characters", "角色卡（1）"],
+    ["sources", "资料源（1）"],
+    ["presets", "写作预设（1）"],
+    ["state", "状态树"],
+    ["skills", "项目技能"],
+    ["export", "导出整本书"],
+  ];
+  for (const [tab, marker] of tabs) {
+    const out = render({
+      loading: false,
+      tab,
+      projects: [project({})],
+      activeId: "p1",
+      detail: adminDetail,
+      chapter: { id: "c1", title: "第一章 灯下", tags: [], words: 3200, content: "雨。", updatedAt: 0 },
+      chapterId: "c1",
+    });
+    check(`${tab} tab 渲染（${marker}）`, out.error === undefined, out.error ?? "");
+    check(`${tab} tab 有内容`, out.html?.includes(marker) === true);
   }
 }
 

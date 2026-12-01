@@ -95,11 +95,14 @@ export class SkillStore {
     const cwd = await this.ops.resolve(session.cwd, session);
     const target = await this.ops.resolve(root, session);
     if (!this.ctx.fs.contains(cwd, target)) {
-      throw new Error(
-        `project skills live at "${target.displayPath}", which is outside this session's workspace ` +
-          `(${cwd.displayPath}). The harness scans .dsh/skills under the nearest directory containing .git, ` +
-          "and this plugin will not write outside the workspace — start the session from the project root, " +
-          "or put the SKILL.md files there by hand.",
+      throw Object.assign(
+        new Error(
+          `project skills live at "${target.displayPath}", which is outside this session's workspace ` +
+            `(${cwd.displayPath}). The harness scans .dsh/skills under the nearest directory containing .git, ` +
+            "and this plugin will not write outside the workspace — start the session from the project root, " +
+            "or put the SKILL.md files there by hand.",
+        ),
+        { code: "NN_BAD_REQUEST" },
       );
     }
     return root;
@@ -242,8 +245,20 @@ export class SkillStore {
     path: string,
     overwrite: boolean | undefined,
   ): Promise<SkillImportResult> {
+    return this.importPackText(session, await this.ops.readText(path, session), overwrite);
+  }
+
+  /**
+   * 从**文本**导入（面板上传走这条：不为一次上传在数据目录里留中间文件）。
+   * 与 `importPack` 共用同一套校验与落盘顺序。
+   */
+  async importPackText(
+    session: FsSession,
+    text: string,
+    overwrite: boolean | undefined,
+  ): Promise<SkillImportResult> {
     const root = await this.skillsRoot(session);
-    const pack = parseSkillPack(await this.ops.readText(path, session));
+    const pack = parseSkillPack(text);
     const plan = pack.skills.map((skill) => ({
       skill,
       text: renderPackedSkill(skill),
@@ -306,6 +321,12 @@ export class SkillStore {
     if (skill.dir) await this.ops.removeDir(skill.dir, session);
     else await this.ops.removeFile(skill.file, session);
     return skill;
+  }
+
+  /** 导出的包本体（面板直接下载，不落盘） */
+  async packFor(session: FsSession, ref: string): Promise<SkillPack> {
+    const skill = await this.resolveSkill(session, ref);
+    return this.asPack([skill], session);
   }
 
   /**

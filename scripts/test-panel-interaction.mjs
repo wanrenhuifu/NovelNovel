@@ -68,6 +68,7 @@ async function mount(stateOverrides) {
     selectProject: [],
     refresh: 0,
     saveChapter: [],
+    saveChapterExpected: [],
     createChapter: [],
     renameChapter: [],
     deleteChapter: [],
@@ -109,8 +110,9 @@ async function mount(stateOverrides) {
                 },
                 // 写操作在面板里是"先请求后重取"，这里只记下调用与参数——
                 // 重取由 state.ts 负责，交互测试要验的是**接线**（点了有没有调、传的是什么）
-                saveChapter: (content) => {
+                saveChapter: (content, expected) => {
                   calls.saveChapter.push(content);
+                  calls.saveChapterExpected.push(expected);
                 },
                 createChapter: (title) => {
                   calls.createChapter.push(title);
@@ -148,7 +150,15 @@ async function mount(stateOverrides) {
     });
   };
   await render();
-  return { container, calls, unmount: () => act(() => root.unmount()) };
+  return {
+    container,
+    calls,
+    update: async (overrides) => {
+      state = { ...state, ...overrides };
+      await render();
+    },
+    unmount: () => act(() => root.unmount()),
+  };
 }
 
 /** 按可见文字找按钮：比 `querySelectorAll("button")[0]` 稳（新增一个按钮就会错位） */
@@ -408,8 +418,48 @@ console.log("--- 正文编辑 ---");
     calls.saveChapter[0] === "改过的正文",
     JSON.stringify(calls.saveChapter),
   );
+  check(
+    "保存携带打开时的底稿（CAS 基准）",
+    calls.saveChapterExpected[0] === "正文",
+    JSON.stringify(calls.saveChapterExpected),
+  );
   await click(buttonByText(container, "重新加载"));
   check("「重新加载」触发 refresh（冲突后拿回最新正文的路）", calls.refresh >= 1, `refresh=${String(calls.refresh)}`);
+  await unmount();
+}
+// ── 自动更新：外部改写正文时，草稿与底稿都不能被悄悄换掉 ───────────
+console.log("--- 外部更新与草稿 ---");
+{
+  const { container, calls, update, unmount } = await mount(baseState);
+  await click(buttonByText(container, "编辑正文"));
+  const textarea = container.querySelector(".nnv-textarea");
+  if (textarea) await change(textarea, "我的草稿");
+  // 模拟轮询/另一个窗口把磁盘上的正文换成了新的一版
+  await update({
+    chapter: { ...baseState.chapter, content: "模型新写的正文", updatedAt: 1 },
+  });
+  const textarea2 = container.querySelector(".nnv-textarea");
+  check("外部更新后草稿还在编辑器里", textarea2?.value === "我的草稿", textarea2?.value ?? "(无)");
+  const hints = [...container.querySelectorAll(".nnv-hint")].map((el) => el.textContent ?? "");
+  check(
+    "提示底稿已被外部更新",
+    hints.some((text) => text.includes("底稿已被外部更新")),
+    JSON.stringify(hints),
+  );
+  await click(buttonByText(container, "保存"));
+  check(
+    "保存仍以**打开时**的底稿为基准（服务端会 409，而不是静默覆盖）",
+    calls.saveChapterExpected[0] === "正文",
+    JSON.stringify(calls.saveChapterExpected),
+  );
+  await unmount();
+}
+// ── stale 提示：正文不自动替换，给显式重新加载 ─────────────────────
+{
+  const { container, unmount } = await mount({ ...baseState, chapterStale: true });
+  check("当前章有外部更新时显示 stale 提示", container.querySelector(".nnv-stale") !== null);
+  check("stale 提示里有重新加载按钮", buttonByText(container, "重新加载这一章") !== undefined);
+  check("stale 时阅读态正文仍是旧的（不自动替换）", container.querySelector(".nnv-prose")?.textContent?.includes("正文") === true);
   await unmount();
 }
 
@@ -470,7 +520,15 @@ console.log("--- 角色卡与目标字数 ---");
   await unmount();
 }
 {
-  const detail = { ...baseDetail, project: { ...baseDetail.project, targetWords: 100000 } };
+  // 顶栏字数以详情为准（作品列表的 words 是取列表那一刻的快照）
+  const detail = {
+    ...baseDetail,
+    project: { ...baseDetail.project, targetWords: 100000 },
+    chapters: baseDetail.chapters.map((chapter, index) => ({
+      ...chapter,
+      words: index === 0 ? 36000 : 0,
+    })),
+  };
   const projects = [{ id: "p1", title: "夜行者", chapters: 3, words: 36000, targetWords: 100000, active: true, updatedAt: 0 }];
   const { container, unmount } = await mount({ ...baseState, detail, projects });
   const entry = container.querySelector(".nnv-target");

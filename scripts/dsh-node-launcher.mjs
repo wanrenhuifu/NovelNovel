@@ -100,7 +100,11 @@ export function runInDshNode(script, profileName) {
     });
     status = result.status ?? 1;
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    try {
+      rmSync(scratch, { recursive: true, force: true });
+    } catch {
+      // Windows 上子进程刚退出时偶发 EPERM（目录还被占着）；一次性临时目录，留给系统清理
+    }
   }
   return status;
 }

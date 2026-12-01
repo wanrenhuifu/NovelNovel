@@ -55,6 +55,13 @@ declare interface ClientContext {
   readonly slots: ClientSlotsService;
   on(event: string, handler: (...args: unknown[]) => void): () => void;
   effect(callback: () => void | (() => void), label?: string): () => void;
+  /** Cordis 服务查找（客户端 ctx 上也有 `get`，与宿主同一套语义） */
+  get<T = unknown>(name: string): T | undefined;
+}
+
+/** 首方目录选择服务（桌面端提供原生选择框；没有时面板退回手输路径） */
+declare interface ClientUiWorkspaceService {
+  pickDirectory(): Promise<string | null>;
 }
 
 /**

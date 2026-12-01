@@ -1,12 +1,12 @@
 /**
  * dsh-novelnovel 插件入口。
  *
- * 一行配置同时挂起：作品/章节/角色卡/世界书/预设的文件存储、8 个 novel_* 工具、
+ * 一行配置同时挂起：作品/章节/角色卡/世界书/预设/资料源/状态/技能的文件存储、11 个 novel_* 工具、
  * 8 个技能、/novel 斜杠命令与一小段系统提示词。
  * 全部通过 ctx 注册，插件卸载时由 Cordis 自动撤销。
  *
  * **两个半边**：本文件是宿主半边；浏览器半边在 `src/client/`，走 `exports["./client"]`
- * （见 build.client.mjs）。另外注册 3 条只读 `/api/novel.*` 路由供面板取数。
+ * （见 build.client.mjs）。另外注册 12 条 `/api/novel.*` 路由（工作区启动 + 读 + 写）供面板使用。
  *
  * 客户端半边是 **fail-closed** 的：`lib/client.js` 读不到就会让**所有**客户端插件
  * （含首方 UI）一起加载不出来。所以 `dsh.client` 与产物必须同时成立——
@@ -161,7 +161,7 @@ export function apply(ctx: Context, rawConfig?: PluginConfig): void {
   });
 
   // Web 面板的接口（读 + 写）；没有 connection 服务（headless/sdk 组合）时自行跳过
-  registerClientApi(ctx, store);
+  registerClientApi(ctx, store, skillStore);
 
   ctx.inject(["skills"], (skillCtx) => {
     void registerSkills(skillCtx).catch((error: unknown) => {

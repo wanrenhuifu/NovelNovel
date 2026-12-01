@@ -43,6 +43,7 @@ console.log(`harness: ${harnessRoot()}`);
 const { Context } = await load("@deepseek-ai/cordis");
 const { default: SystemPrompt } = await load("@deepseek-ai/dsh-system-prompt");
 const { default: ToolRuntime } = await load("@deepseek-ai/dsh-tools");
+const NativeToolExecutor = await load("@deepseek-ai/dsh-tool-executor-native");
 const { default: LocalFileSystem } = await load("@deepseek-ai/dsh-fs-local");
 const { default: SkillRegistry } = await load("@deepseek-ai/dsh-skill");
 const plugin = await load("dsh-novelnovel");
@@ -54,6 +55,9 @@ mkdirSync(join(workspace, ".git"), { recursive: true });
 const ctx = new Context();
 await ctx.plugin(SystemPrompt);
 await ctx.plugin(ToolRuntime);
+// 0.2.2 起工具执行器从 dsh-tools 里拆出去了：不装它，ctx.tools.execute 会抛
+// ToolExecutorUnavailableError（参数/输出 schema 的真分发链路就测不到）。
+await ctx.plugin(NativeToolExecutor);
 await ctx.plugin(LocalFileSystem, { cwd: workspace });
 await ctx.plugin(SkillRegistry);
 
@@ -105,14 +109,14 @@ const callWith = async (exec, name, args) => {
  */
 const dispatch = async (name, args) => {
   const controller = new AbortController();
-  return ctx.tools.execute({
-    callId: `dispatch_${name}`,
-    rootCallId: `dispatch_${name}`,
-    name,
-    arguments: args,
+  // 0.2.2 起 `ctx.tools.execute` 收的是**一批**调用（calls 是模型给的原始参数串），
+  // 单调用也要包成 batch；返回值是 `{ results: [{ callId, result }] }`。
+  const batch = await ctx.tools.execute({
+    calls: [{ id: `dispatch_${name}`, name, arguments: JSON.stringify(args) }],
     agent: { id: "agent_dispatch", session: { header: { cwd: workspace } } },
     signal: controller.signal,
   });
+  return batch.results[0]?.result;
 };
 
 /** 从分发结果里取出工具返回值（失败时把 model-facing 内容带进断言信息） */
@@ -1002,8 +1006,21 @@ step("panel writes are recorded too");
   });
   // 软挂载：connection 是 provide 之后回调才跑的（插件 apply 时它还不存在）
   await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(panelRoutes.size, 4, "三条读 + 一条角色卡（读写共用 path）");
-  for (const path of ["/api/novel.projects", "/api/novel.project", "/api/novel.chapter", "/api/novel.character"]) {
+  assert.equal(panelRoutes.size, 12, "12 条 /api/novel.* 路由（工作区 + 作品 + 修订 + 章节 + 角色 + 词条 + 预设 + 资料源 + 状态 + 技能 + 导出）");
+  for (const path of [
+    "/api/novel.workspace",
+    "/api/novel.projects",
+    "/api/novel.project",
+    "/api/novel.revision",
+    "/api/novel.chapter",
+    "/api/novel.character",
+    "/api/novel.lorebook",
+    "/api/novel.preset",
+    "/api/novel.source",
+    "/api/novel.state",
+    "/api/novel.skill",
+    "/api/novel.export",
+  ]) {
     assert.ok(panelRoutes.has(path), `${path} 应注册`);
   }
 

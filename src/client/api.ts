@@ -1,12 +1,20 @@
 /**
  * 与宿主 `/api/novel.*` 路由的通信。
  *
- * 两条硬约定：
+ * 三条硬约定：
  * - 路径是**文档相对**的（`api/novel.projects`，不以 `/` 开头）——这是首方产物的写法，
  *   保证面板在带路径前缀的反向代理下也对。
  * - 认证靠同源 cookie（HttpOnly），代码里看不到也不需要 token；
  *   因此**不要**加自定义 header，也不要自己处理 401——`connection/reset` 事件才是重连信号。
+ * - 每个请求都带**工作区作用域**（`workspace` id + `cwd` 路径）。宿主只认它判定过的目录，
+ *   前端多带一个 `cwd` 只是为了兼容"目录已不在登记表、但仍有活会话"的情况。
  */
+
+/** 请求的工作区作用域：id 优先，cwd 是回退（两者都过宿主校验） */
+export interface Scope {
+  workspace?: string;
+  cwd?: string;
+}
 
 export interface ApiError {
   code: string;
@@ -27,12 +35,10 @@ export class ApiFailure extends Error {
 /**
  * 把路由路径 + 查询参数拼成**文档相对**的请求地址（不以 `/` 开头）。
  *
- * 抽出来是为了能测：它看着只有两行，但错了面板就整个取不到数据，而这半边从来没有过验证。
  * 三条不能破的约定：
  * - 前导 `/` 必须去掉（去掉后才是文档相对，反代前缀下也对）；
- * - `value === ""` 与 `undefined` 一样跳过——空串会被后端当成"没传"，但拼上去会让
- *   `known_workspace` 那类分支收到 `cwd=` 而不是缺省；
- * - 已有 query 要保留（目前调用方都不带，但拼装逻辑不能假设）。
+ * - `value === ""` 与 `undefined` 一样跳过——空串会被后端当成"没传"；
+ * - 已有 query 要保留。
  */
 export function buildRequestTarget(path: string, params: Record<string, string | undefined>): string {
   const url = new URL(path, "http://localhost/");
@@ -58,7 +64,14 @@ export function parseResponse<T>(ok: boolean, status: number, body: unknown): T 
   return (body as { data: T }).data;
 }
 
-async function request<T>(path: string, params: Record<string, string | undefined>): Promise<T> {
+function scopeParams(scope: Scope | undefined): Record<string, string | undefined> {
+  return { workspace: scope?.workspace, cwd: scope?.cwd };
+}
+
+async function request<T>(
+  path: string,
+  params: Record<string, string | undefined>,
+): Promise<T> {
   const response = await fetch(buildRequestTarget(path, params), {
     headers: { accept: "application/json" },
   });
@@ -66,13 +79,6 @@ async function request<T>(path: string, params: Record<string, string | undefine
   return parseResponse<T>(response.ok, response.status, body);
 }
 
-/**
- * 写请求（JSON body）。
- *
- * `content-type: application/json` 是**协议要求**，不是认证头——认证仍然只靠同源 cookie
- * （见文件头）。宿主侧对写请求另有一道同源校验（`Sec-Fetch-Site` / `Origin`），
- * 浏览器会自动带上，这里什么都不用做。
- */
 async function send<T>(
   path: string,
   params: Record<string, string | undefined>,
@@ -88,8 +94,9 @@ async function send<T>(
 }
 
 /**
- * 上传请求：body 就是文件本身（角色卡可能是 PNG 的几千字节，也可能是几百 KB）。
- * 不走 JSON + base64：那会白白多出三分之一体积，而且宿主侧还要再解一次码。
+ * 上传请求：body 就是文件本身。
+ * **content-type 一律 `application/octet-stream`**：角色卡的 `application/json` 分支保留给
+ * 面板的 JSON 操作（set-active / delete），JSON 卡若以 `application/json` 送过去会被当成操作体。
  */
 async function upload<T>(
   path: string,
@@ -100,12 +107,29 @@ async function upload<T>(
     method: "POST",
     headers: {
       accept: "application/json",
-      "content-type": file.type === "" ? "application/octet-stream" : file.type,
+      "content-type": "application/octet-stream",
     },
     body: file,
   });
   const parsed: unknown = await response.json().catch(() => undefined);
   return parseResponse<T>(response.ok, response.status, parsed);
+}
+
+// ── 形状 ─────────────────────────────────────────────────────────────
+
+export interface WorkspaceInfo {
+  id: string;
+  path: string;
+  title: string;
+  registered: boolean;
+  status: "ok" | "missing-dir" | "unknown";
+}
+
+export interface WorkspaceListing {
+  workspaces: WorkspaceInfo[];
+  active: WorkspaceInfo | null;
+  defaultDirectory?: string;
+  canCreate: boolean;
 }
 
 export interface ProjectSummary {
@@ -122,9 +146,9 @@ export interface ProjectList {
   projects: ProjectSummary[];
   unreadable: { id: string; error: string }[];
   workspaceError?: string;
+  workspace: WorkspaceInfo;
 }
 
-/** 自检结论（`ChapterMeta.review` 的面板视图）；没有就是 null */
 export interface ReviewSummary {
   verdict: "pass" | "fail" | "inconclusive";
   attempts: number;
@@ -134,7 +158,10 @@ export interface ChapterSummary {
   id: string;
   title: string;
   tags: string[];
+  goal: string;
+  summary: string;
   words: number;
+  hasBody: boolean;
   updatedAt: number;
   review: ReviewSummary | null;
 }
@@ -148,18 +175,121 @@ export interface CharacterSummary {
   description: string;
 }
 
+export interface StoredCharacter {
+  id: string;
+  name: string;
+  specVersion: string;
+  description: string;
+  personality: string;
+  scenario: string;
+  firstMes: string;
+  mesExample: string;
+  creatorNotes: string;
+  creator: string;
+  active: boolean;
+  avatar: string | null;
+  createdAt: number;
+  lorebookEntriesInCard: number;
+}
+
 export interface LoreEntrySummary {
   id: string;
   name: string;
   keys: string;
   enabled: boolean;
+  constant: boolean;
+  channel: string | null;
+  chars: number;
+  source?: string;
+}
+
+export interface LoreEntry {
+  id: string;
+  name: string;
+  keys: string;
+  content: string;
+  enabled: boolean;
+  constant?: boolean;
+  position?: "before_char" | "after_char";
+  channel: string | null;
+  source?: string;
+  chars: number;
+}
+
+export interface PresetSummary {
+  id: string;
+  name: string;
+  kind: "system" | "context" | "instruct";
+  active: boolean;
+  systemChars: number;
+  storyChars: number;
+  createdAt: number;
+}
+
+export interface PresetDetail extends PresetSummary {
+  systemPrompt: string;
+  storyString: string;
+}
+
+export interface SourceRecord {
+  id: string;
+  kind: "card" | "lore-book";
+  name: string;
+  enabled: boolean;
+  priority: number;
+  originFile: string;
+  originSize: number;
+  createdAt: number;
+  counts: Record<string, number>;
+}
+
+export interface SourceEntry {
+  name: string;
+  keys: string;
+  content: string;
+  enabled: boolean;
+  channel: string;
+  reason?: string;
+  constant?: boolean;
+  position?: "before_char" | "after_char";
+}
+
+export interface StoredSource {
+  record: SourceRecord;
+  payload: {
+    kind: "card" | "lore-book";
+    name: string;
+    meta: Record<string, unknown> | null;
+    entries: SourceEntry[];
+    rules: string;
+    initvarText: string;
+    notes: string[];
+  };
 }
 
 export interface ProjectDetail {
-  project: { id: string; title: string; synopsis: string; updatedAt: number; targetWords: number | null };
+  project: {
+    id: string;
+    title: string;
+    synopsis: string;
+    worldbuilding: string;
+    authorNote: string;
+    outline: string;
+    targetWords: number | null;
+    createdAt: number;
+    updatedAt: number;
+  };
   chapters: ChapterSummary[];
   characters: CharacterSummary[];
+  charactersBroken: { file: string; error: string }[];
+  orphanAvatars: string[];
   lorebook: LoreEntrySummary[];
+  lorebookError?: string;
+  presets: { activeId: string | null; items: PresetSummary[]; error?: string };
+  sources: SourceRecord[];
+  progress: { total: number; written: number; next: { id: string; title: string; goal: string } | null };
+  state: { keys: number; updatedAt: number | null };
+  workspace: WorkspaceInfo;
 }
 
 export interface ChapterDetail {
@@ -169,9 +299,39 @@ export interface ChapterDetail {
     title: string;
     content: string;
     words: number;
+    tags: string[];
     goal: string;
+    summary: string;
+    updatedAt: number;
     review: ReviewSummary | null;
   };
+}
+
+export interface SearchHit {
+  chapterId: string;
+  chapterTitle: string;
+  pos: number | null;
+  segments: { text: string; hit: boolean }[];
+}
+
+export interface StateData {
+  tree: Record<string, unknown>;
+  rendered: string;
+  updatedAt: number | null;
+  log: Record<string, unknown>[];
+}
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  path: string;
+  imported?: { pack: string; author?: string; version?: string; importedAt: number };
+  shadowsBundled: boolean;
+}
+
+export interface SkillListing {
+  skills: SkillInfo[];
+  broken: { path: string; error: string }[];
 }
 
 export interface ImportedCharacter {
@@ -181,80 +341,133 @@ export interface ImportedCharacter {
   avatarNote?: string;
 }
 
-/**
- * 面板的写请求都带 `confirm: true` 的那几处（删章节 / 删卡）：确认对话框在**面板侧**
- * （用户点了"删除"才会发这个请求），请求里的字段只是把这个意图说清楚——
- * 宿主侧的确认闸与工具侧是同一个（`confirm=true` 才动手），这里不能省。
- */
-export const api = {
-  listProjects: (cwd?: string) => request<ProjectList>("api/novel.projects", { cwd }),
-  readProject: (cwd: string | undefined, project?: string) =>
-    request<ProjectDetail>("api/novel.project", { cwd, project }),
-  readChapter: (cwd: string | undefined, chapter: string, project?: string) =>
-    request<ChapterDetail>("api/novel.chapter", { cwd, chapter, project }),
+export interface ExportResult {
+  path: string;
+  bytes: number;
+  chapters: number;
+  words: number;
+}
 
-  setTargetWords: (cwd: string | undefined, project: string | undefined, targetWords: number | null) =>
-    send<{ projectId: string; targetWords: number | null }>("api/novel.project", { cwd, project }, {
-      action: "set-target-words",
-      targetWords,
+// ── 请求面 ───────────────────────────────────────────────────────────
+
+const withProject = (scope: Scope, project?: string) => ({ ...scopeParams(scope), project });
+
+export const api = {
+  // 工作区
+  listWorkspaces: () => request<WorkspaceListing>("api/novel.workspace", {}),
+  createWorkspace: (path: string) =>
+    send<{ workspace: WorkspaceInfo }>("api/novel.workspace", {}, { action: "create", path }),
+
+  // 作品
+  listProjects: (scope: Scope) => request<ProjectList>("api/novel.projects", scopeParams(scope)),
+  readProject: (scope: Scope, project?: string) =>
+    request<ProjectDetail>("api/novel.project", withProject(scope, project)),
+  /** 轻量指纹：面板轮询它来判断"磁盘上有没有人写过" */
+  readRevision: (scope: Scope, project?: string) =>
+    request<{ projectId: string; revision: string }>(
+      "api/novel.revision",
+      withProject(scope, project),
+    ),
+  createProject: (
+    scope: Scope,
+    input: { title: string; synopsis?: string; worldbuilding?: string; authorNote?: string; outline?: string },
+  ) => send<{ projectId: string }>("api/novel.projects", scopeParams(scope), { action: "create", ...input }),
+  useProject: (scope: Scope, project: string) =>
+    send<{ projectId: string }>("api/novel.projects", scopeParams(scope), { action: "use", project }),
+  updateProject: (
+    scope: Scope,
+    project: string,
+    patch: {
+      title?: string;
+      synopsis?: string;
+      worldbuilding?: string;
+      authorNote?: string;
+      outline?: string;
+      targetWords?: number | null;
+    },
+  ) =>
+    send<{ project: ProjectDetail["project"] }>("api/novel.project", scopeParams(scope), {
+      action: "update",
+      project,
+      patch,
+    }),
+  deleteProject: (scope: Scope, project: string) =>
+    send<{ deleted: true }>("api/novel.project", scopeParams(scope), {
+      action: "delete",
+      project,
+      confirm: true,
     }),
 
-  createChapter: (
-    cwd: string | undefined,
-    project: string | undefined,
-    title: string,
-    goal?: string,
-  ) =>
+  // 章节
+  readChapter: (scope: Scope, chapter: string, project?: string) =>
+    request<ChapterDetail>("api/novel.chapter", { ...scopeParams(scope), chapter, project }),
+  searchChapters: (scope: Scope, query: string, project?: string, limit?: number) =>
+    request<{ query: string; matches: SearchHit[] }>("api/novel.chapter", {
+      ...scopeParams(scope),
+      project,
+      q: query,
+      ...(limit === undefined ? {} : { limit: String(limit) }),
+    }),
+  createChapter: (scope: Scope, project: string | undefined, title: string, goal?: string) =>
     send<{ chapter: { id: string; title: string; words: number } }>(
       "api/novel.chapter",
-      { cwd, project },
-      { action: "create", title, ...(goal === undefined || goal === "" ? {} : { goal }) },
+      scopeParams(scope),
+      { action: "create", project, title, ...(goal === undefined || goal === "" ? {} : { goal }) },
     ),
-
-  /** 保存正文。`expectedContent` 是**面板读到的那份文本**：对不上就是 409（有人改过了） */
+  appendChapter: (
+    scope: Scope,
+    project: string | undefined,
+    chapter: string,
+    content: string,
+  ) =>
+    send<{ chapterId: string; words: number }>("api/novel.chapter", scopeParams(scope), {
+      action: "append",
+      project,
+      chapter,
+      content,
+    }),
   saveChapter: (
-    cwd: string | undefined,
+    scope: Scope,
     project: string | undefined,
     chapter: string,
     content: string,
     expectedContent: string,
   ) =>
-    send<{ chapterId: string; words: number }>("api/novel.chapter", { cwd, project }, {
+    send<{ chapterId: string; words: number }>("api/novel.chapter", scopeParams(scope), {
       action: "write",
+      project,
       chapter,
       content,
       expectedContent,
     }),
-
-  renameChapter: (cwd: string | undefined, project: string | undefined, chapter: string, title: string) =>
-    send<{ chapterId: string; title: string }>("api/novel.chapter", { cwd, project }, {
+  renameChapter: (scope: Scope, project: string | undefined, chapter: string, title: string) =>
+    send<{ chapterId: string; title: string }>("api/novel.chapter", scopeParams(scope), {
       action: "rename",
+      project,
       chapter,
       title,
     }),
-
-  deleteChapter: (cwd: string | undefined, project: string | undefined, chapter: string) =>
-    send<{ chapterId: string; deleted: boolean }>("api/novel.chapter", { cwd, project }, {
+  deleteChapter: (scope: Scope, project: string | undefined, chapter: string) =>
+    send<{ chapterId: string; deleted: boolean }>("api/novel.chapter", scopeParams(scope), {
       action: "delete",
+      project,
       chapter,
       confirm: true,
     }),
-
   moveChapter: (
-    cwd: string | undefined,
+    scope: Scope,
     project: string | undefined,
     chapter: string,
     direction: "up" | "down",
   ) =>
-    send<{ chapterId: string; moved: string }>("api/novel.chapter", { cwd, project }, {
+    send<{ chapterId: string; moved: string }>("api/novel.chapter", scopeParams(scope), {
       action: "move",
+      project,
       chapter,
       direction,
     }),
-
-  /** 拖拽落点：把 chapter 放到 target 的 before/after（与 ↑↓ 的 move 语义一致，但可跳位） */
   reorderChapter: (
-    cwd: string | undefined,
+    scope: Scope,
     project: string | undefined,
     chapter: string,
     target: string,
@@ -262,33 +475,298 @@ export const api = {
   ) =>
     send<{ chapterId: string; placed: string; target: string; order: string[] }>(
       "api/novel.chapter",
-      { cwd, project },
-      { action: "reorder", chapter, target, position },
+      scopeParams(scope),
+      { action: "reorder", project, chapter, target, position },
     ),
-
-  importCharacter: (cwd: string | undefined, project: string | undefined, file: File) =>
-    upload<ImportedCharacter>(
-      "api/novel.character",
-      { cwd, project, filename: file.name },
-      file,
+  updateChapterMeta: (
+    scope: Scope,
+    project: string | undefined,
+    chapter: string,
+    patch: { goal?: string; summary?: string; tags?: string[] },
+  ) =>
+    send<{ chapterId: string; goal: string; summary: string; tags: string[] }>(
+      "api/novel.chapter",
+      scopeParams(scope),
+      { action: "meta", project, chapter, ...patch },
     ),
+  tagChapter: (
+    scope: Scope,
+    project: string | undefined,
+    chapter: string,
+    patch: { tags?: string[]; addTags?: string[]; removeTags?: string[] },
+  ) =>
+    send<{ chapterId: string; tags: string[] }>("api/novel.chapter", scopeParams(scope), {
+      action: "tag",
+      project,
+      chapter,
+      ...patch,
+    }),
 
+  // 角色卡
+  listCharacters: (scope: Scope, project?: string) =>
+    request<{ characters: CharacterSummary[] }>("api/novel.character", withProject(scope, project)),
+  readCharacter: (scope: Scope, project: string | undefined, character: string) =>
+    request<{ character: StoredCharacter }>("api/novel.character", {
+      ...scopeParams(scope),
+      project,
+      detail: character,
+    }),
+  updateCharacter: (
+    scope: Scope,
+    project: string | undefined,
+    character: string,
+    patch: Partial<
+      Pick<
+        StoredCharacter,
+        | "name"
+        | "description"
+        | "personality"
+        | "scenario"
+        | "firstMes"
+        | "mesExample"
+        | "creatorNotes"
+        | "creator"
+        | "active"
+      >
+    >,
+  ) =>
+    send<{ character: StoredCharacter }>("api/novel.character", scopeParams(scope), {
+      action: "update",
+      project,
+      character,
+      patch,
+    }),
+  importCharacter: (scope: Scope, project: string | undefined, file: File) =>
+    upload<ImportedCharacter>("api/novel.character", {
+      ...scopeParams(scope),
+      project,
+      filename: file.name,
+    }, file),
   setCharacterActive: (
-    cwd: string | undefined,
+    scope: Scope,
     project: string | undefined,
     character: string,
     active: boolean,
   ) =>
-    send<{ characterId: string; active: boolean }>("api/novel.character", { cwd, project }, {
+    send<{ characterId: string; active: boolean }>("api/novel.character", scopeParams(scope), {
       action: "set-active",
+      project,
       character,
       active,
     }),
-
-  deleteCharacter: (cwd: string | undefined, project: string | undefined, character: string) =>
-    send<{ characterId: string; deleted: boolean }>("api/novel.character", { cwd, project }, {
+  deleteCharacter: (scope: Scope, project: string | undefined, character: string) =>
+    send<{ characterId: string; deleted: boolean }>("api/novel.character", scopeParams(scope), {
       action: "delete",
+      project,
       character,
       confirm: true,
+    }),
+  /** 头像地址（img src 用；文档相对路径） */
+  avatarUrl: (scope: Scope, project: string | undefined, character: string) =>
+    buildRequestTarget("api/novel.character", {
+      ...scopeParams(scope),
+      project,
+      avatar: character,
+    }),
+  cardUrl: (scope: Scope, project: string | undefined, character: string) =>
+    buildRequestTarget("api/novel.character", { ...scopeParams(scope), project, card: character }),
+
+  // 词条
+  readLorebook: (scope: Scope, project?: string) =>
+    request<{ entries: LoreEntry[]; error?: string }>(
+      "api/novel.lorebook",
+      withProject(scope, project),
+    ),
+  addLore: (
+    scope: Scope,
+    project: string | undefined,
+    input: {
+      name: string;
+      keys: string;
+      content: string;
+      enabled?: boolean;
+      constant?: boolean;
+      position?: string | null;
+      channel?: string | null;
+    },
+  ) =>
+    send<{ added: number; skipped: number; total: number }>("api/novel.lorebook", scopeParams(scope), {
+      action: "add",
+      project,
+      ...input,
+    }),
+  updateLore: (
+    scope: Scope,
+    project: string | undefined,
+    entry: string,
+    patch: {
+      name?: string;
+      keys?: string;
+      content?: string;
+      enabled?: boolean;
+      constant?: boolean;
+      position?: string | null;
+      channel?: string | null;
+    },
+  ) =>
+    send<{ entry: LoreEntry }>("api/novel.lorebook", scopeParams(scope), {
+      action: "update",
+      project,
+      entry,
+      ...patch,
+    }),
+  toggleLore: (scope: Scope, project: string | undefined, entry: string) =>
+    send<{ entryId: string; enabled: boolean }>("api/novel.lorebook", scopeParams(scope), {
+      action: "toggle",
+      project,
+      entry,
+    }),
+  removeLore: (scope: Scope, project: string | undefined, entry: string) =>
+    send<{ entryId: string; name: string }>("api/novel.lorebook", scopeParams(scope), {
+      action: "remove",
+      project,
+      entry,
+      confirm: true,
+    }),
+
+  // 预设
+  listPresets: (scope: Scope, project?: string) =>
+    request<{ activeId: string | null; presets: PresetSummary[]; error?: string }>(
+      "api/novel.preset",
+      withProject(scope, project),
+    ),
+  readPreset: (scope: Scope, project: string | undefined, preset: string) =>
+    request<{ preset: PresetDetail }>("api/novel.preset", {
+      ...scopeParams(scope),
+      project,
+      preset,
+    }),
+  importPreset: (scope: Scope, project: string | undefined, file: File) =>
+    upload<{ preset: PresetDetail; activated: boolean }>("api/novel.preset", {
+      ...scopeParams(scope),
+      project,
+      upload: "1",
+    }, file),
+  addPreset: (
+    scope: Scope,
+    project: string | undefined,
+    input: { name: string; systemPrompt?: string; storyString?: string },
+  ) =>
+    send<{ preset: PresetDetail; activated: boolean }>("api/novel.preset", scopeParams(scope), {
+      action: "add",
+      project,
+      ...input,
+    }),
+  updatePreset: (
+    scope: Scope,
+    project: string | undefined,
+    preset: string,
+    patch: { name?: string; systemPrompt?: string; storyString?: string },
+  ) =>
+    send<{ preset: PresetDetail }>("api/novel.preset", scopeParams(scope), {
+      action: "update",
+      project,
+      preset,
+      ...patch,
+    }),
+  activatePreset: (scope: Scope, project: string | undefined, preset: string) =>
+    send<{ activeId: string | null }>("api/novel.preset", scopeParams(scope), {
+      action: "activate",
+      project,
+      preset,
+    }),
+  deactivatePreset: (scope: Scope, project: string | undefined) =>
+    send<{ activeId: null }>("api/novel.preset", scopeParams(scope), {
+      action: "deactivate",
+      project,
+    }),
+  removePreset: (scope: Scope, project: string | undefined, preset: string) =>
+    send<{ presetId: string; name: string }>("api/novel.preset", scopeParams(scope), {
+      action: "remove",
+      project,
+      preset,
+      confirm: true,
+    }),
+
+  // 资料源
+  listSources: (scope: Scope, project?: string) =>
+    request<{ sources: SourceRecord[] }>("api/novel.source", withProject(scope, project)),
+  readSource: (scope: Scope, project: string | undefined, source: string) =>
+    request<StoredSource>("api/novel.source", { ...scopeParams(scope), project, source }),
+  importSource: (scope: Scope, project: string | undefined, file: File) =>
+    upload<{ record: SourceRecord; report: string[]; merged: { added: number; skipped: number } }>(
+      "api/novel.source",
+      { ...scopeParams(scope), project, upload: "1", filename: file.name },
+      file,
+    ),
+  setSourceEnabled: (
+    scope: Scope,
+    project: string | undefined,
+    source: string,
+    enabled: boolean,
+  ) =>
+    send<{ source: SourceRecord }>("api/novel.source", scopeParams(scope), {
+      action: enabled ? "enable" : "disable",
+      project,
+      source,
+    }),
+
+  // 状态
+  readState: (scope: Scope, project?: string) =>
+    request<StateData>("api/novel.state", withProject(scope, project)),
+  saveState: (scope: Scope, project: string | undefined, tree: Record<string, unknown>) =>
+    send<{ keys: number }>("api/novel.state", scopeParams(scope), {
+      action: "set",
+      project,
+      tree,
+    }),
+  initState: (scope: Scope, project: string | undefined, source: string) =>
+    send<{ tree: Record<string, unknown>; keys: number; sourceName: string }>(
+      "api/novel.state",
+      scopeParams(scope),
+      { action: "init", project, source },
+    ),
+  applyState: (scope: Scope, project: string | undefined, patch: string) =>
+    send<{
+      applied: { op: string; path: string }[];
+      rejected: { op: string; path: string; reason: string }[];
+      errors: string[];
+      tree: Record<string, unknown>;
+    }>("api/novel.state", scopeParams(scope), { action: "apply", project, patch }),
+  clearState: (scope: Scope, project: string | undefined) =>
+    send<{ keys: number }>("api/novel.state", scopeParams(scope), {
+      action: "clear",
+      project,
+      confirm: true,
+    }),
+
+  // 技能
+  listSkills: (scope: Scope) => request<SkillListing>("api/novel.skill", scopeParams(scope)),
+  importSkillPack: (scope: Scope, file: File) =>
+    upload<{ pack: string; written: { name: string; path: string; overwritten: boolean }[] }>(
+      "api/novel.skill",
+      { ...scopeParams(scope), upload: "1" },
+      file,
+    ),
+  exportSkill: (scope: Scope, name: string) =>
+    send<{ pack: unknown; filename: string }>("api/novel.skill", scopeParams(scope), {
+      action: "export",
+      name,
+    }),
+  removeSkill: (scope: Scope, name: string) =>
+    send<{ name: string; path: string }>("api/novel.skill", scopeParams(scope), {
+      action: "remove",
+      name,
+      confirm: true,
+    }),
+
+  // 导出
+  exportUrl: (scope: Scope, project: string | undefined, format: "md" | "txt" | "backup") =>
+    buildRequestTarget("api/novel.export", { ...scopeParams(scope), project, format }),
+  exportToWorkspace: (scope: Scope, project: string | undefined, format: "md" | "txt" | "backup") =>
+    send<ExportResult>("api/novel.export", scopeParams(scope), {
+      action: "export",
+      project,
+      format,
     }),
 };

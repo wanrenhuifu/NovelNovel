@@ -26,6 +26,8 @@ declare module "node:fs" {
    * 工作区内的链接会骗过它，而 node:fs 的读写是跟随链接的。
    */
   export const realpathSync: { native(path: string): string };
+  /** 工作区列表的"目录还在不在"提示（不是写入前的权威检查） */
+  export function existsSync(path: string): boolean;
 }
 
 declare module "node:path" {
@@ -52,6 +54,7 @@ declare module "node:module" {
 
 declare const process: {
   argv: string[];
+  readonly platform: string;
   env: Record<string, string | undefined>;
   cwd(): string;
 };

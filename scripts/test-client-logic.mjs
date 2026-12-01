@@ -13,6 +13,7 @@ const { module, dir } = await bundleSource(
   [
     'export { stepForKey, nextChapterId } from "./src/client/useChapterKeys";',
     'export { buildRequestTarget, parseResponse, ApiFailure } from "./src/client/api";',
+    'export { shouldAutoStartWorkspace, DEFAULT_PROJECT_TITLE } from "./src/client/startup";',
   ].join("\n"),
   {
     jsx: "automatic",
@@ -22,7 +23,15 @@ const { module, dir } = await bundleSource(
   },
 );
 
-const { stepForKey, nextChapterId, buildRequestTarget, parseResponse, ApiFailure } = module;
+const {
+  stepForKey,
+  nextChapterId,
+  buildRequestTarget,
+  parseResponse,
+  ApiFailure,
+  shouldAutoStartWorkspace,
+  DEFAULT_PROJECT_TITLE,
+} = module;
 rmSync(dir, { recursive: true, force: true });
 
 let passed = 0;
@@ -120,6 +129,12 @@ check("成功时解包 data", parseResponse(true, 200, { data: { ok: 1 } }), { o
   }
   check("透传 error.extra", thrown?.extra, { known: ["a"] });
 }
+
+console.log("--- 启动策略（点侧栏就能写） ---");
+check("空工作区 → 自动新建默认作品", shouldAutoStartWorkspace(0, 0), true);
+check("已有作品 → 不自动新建", shouldAutoStartWorkspace(2, 0), false);
+check("有坏作品 → 不自动新建（不能盖住真正的问题）", shouldAutoStartWorkspace(0, 1), false);
+check("默认书名非空", DEFAULT_PROJECT_TITLE.length > 0, true);
 
 console.log(`\n${failed === 0 ? "全部通过" : `${String(failed)} 项失败`}：${String(passed + failed)} 项检查`);
 process.exit(failed === 0 ? 0 : 1);

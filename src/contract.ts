@@ -179,6 +179,8 @@ export interface FsDirEntry {
    * 比逐文件 stat 便宜一个数量级。
    */
   readonly size?: number;
+  /** 目录项的版本令牌（真品带；面板的指纹用它判断角色卡有没有被改过） */
+  readonly version?: FsVersion;
 }
 /** `fs/observed` 的载荷：确认存在（带版本）或确认不存在 */
 export type FsObservation =
@@ -389,6 +391,63 @@ export interface Context {
 export interface SandboxPolicyService {
   /** 会话的沙箱策略；缺省 request 时给出部署默认（无会话调用走这一支） */
   resolve(request?: { session?: Session }): SandboxExecutionPolicy;
+}
+
+/**
+ * DSH 的工作区登记表（`ctx.workspaceRegistry`）。
+ *
+ * 面板的**启动**靠它：HTTP 路由没有会话上下文，但工作区是用户显式登记过的目录，
+ * 按登记表校验工作目录，比"先在本会话里跑一次工具"可靠得多——那正是旧版面板
+ * 必须先输入一句 prompt 的原因。
+ */
+export interface WorkspaceEntity {
+  readonly id: string;
+  readonly path: string;
+  readonly title: string;
+  status(): Promise<"ok" | "missing-dir">;
+}
+
+export interface WorkspaceRegistryService {
+  get(id: string): WorkspaceEntity | undefined;
+  list(): WorkspaceEntity[];
+  create(path: string, title?: string): Promise<WorkspaceEntity>;
+  resolveByPath(path: string): Promise<WorkspaceEntity | undefined>;
+}
+
+/** 活着的 Agent：面板无会话时用它找"这个工作区有没有真会话" */
+export interface AgentsService {
+  list(): readonly Agent[];
+}
+
+/** `ctx.workingDirectory`：部署默认目录（只在没有登记工作区时作为提示） */
+export interface WorkingDirectoryService {
+  readonly defaultDirectory: string;
+}
+
+/**
+ * 真 Session 的**最小**形状：沙箱策略（`sandboxPolicy.resolve`）要读会话的 projection，
+ * 只用得到这几个成员。`Session.create` 造出来的实例满足它。
+ */
+export interface SessionLike {
+  readonly id: string;
+  readonly header: SessionHeader & { readonly cwd?: string };
+  readonly inheritedEventCount?: number;
+  readonly seq?: number;
+  snapshotEvents(...args: readonly unknown[]): readonly unknown[];
+}
+
+/** `@deepseek-ai/dsh-session` 的最小运行时契约（只抄本插件用到的成员） */
+export interface SessionModule {
+  Session: {
+    create(
+      id: string,
+      seed?: readonly unknown[],
+      header?: Record<string, unknown>,
+      inheritedEventCount?: number,
+    ): SessionLike;
+  };
+  SessionId(id: string): string;
+  SESSION_FORMAT_VERSION: number;
 }
 
 /**

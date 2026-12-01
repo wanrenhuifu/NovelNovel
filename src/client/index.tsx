@@ -92,6 +92,14 @@ export function apply(ctx: ClientContext): void {
   // 浏览器里没有这个全局（曾经因此整块面板渲染时报 ReferenceError → 一片空白）。
   attachClientOps({
     on: (event, listener) => ctx.on(event, listener),
+    // 目录选择是**可选**的：没有 uiWorkspace 的界面（或测试）退回手输路径
+    pickDirectory: () => {
+      const service = ctx.get<ClientUiWorkspaceService>("uiWorkspace");
+      if (service === undefined || typeof service.pickDirectory !== "function") {
+        return Promise.resolve(null);
+      }
+      return service.pickDirectory();
+    },
   });
 
   ctx.slots.inject("sidebar.panellist", () =>
